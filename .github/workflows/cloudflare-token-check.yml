@@ -1,0 +1,52 @@
+name: Cloudflare Token Permission Check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-cloudflare-token:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify Cloudflare API permissions without exposing credentials
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CLOUDFLARE_API_TOKEN:-}" || -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]]; then
+            echo "::error::Required Cloudflare repository secrets are missing."
+            exit 1
+          fi
+
+          check_endpoint() {
+            local label="$1"
+            local endpoint="$2"
+            local response_file
+            response_file="$(mktemp)"
+            local http_code
+            http_code="$(curl --silent --show-error --output "$response_file" --write-out '%{http_code}' \
+              --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+              --header "Content-Type: application/json" \
+              "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/$endpoint")"
+
+            local api_success
+            api_success="$(jq -r '.success // false' "$response_file" 2>/dev/null || echo false)"
+            rm -f "$response_file"
+
+            if [[ "$http_code" == "200" && "$api_success" == "true" ]]; then
+              echo "PASS: $label (HTTP $http_code)"
+            else
+              echo "::error::$label permission check failed (HTTP $http_code, API success: $api_success)."
+              return 1
+            fi
+          }
+
+          check_endpoint "Cloudflare Pages access" "pages/projects"
+          check_endpoint "Workers Scripts access" "workers/scripts"
+          check_endpoint "D1 access" "d1/database"
+
+          echo "Cloudflare token permission checks completed. Credential values were not printed."
