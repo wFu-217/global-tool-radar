@@ -1,0 +1,65 @@
+name: Inspect Production D1 Schema
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect-d1:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Identify Global Tool Radar database and inspect migration state
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          : "${CLOUDFLARE_API_TOKEN:?Missing CLOUDFLARE_API_TOKEN}"
+          : "${CLOUDFLARE_ACCOUNT_ID:?Missing CLOUDFLARE_ACCOUNT_ID}"
+
+          response="$(mktemp)"
+          code="$(curl --silent --show-error --output "$response" --write-out '%{http_code}' \
+            --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            --header "Content-Type: application/json" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database?per_page=100")"
+          if [[ "$code" != "200" ]] || [[ "$(jq -r '.success // false' "$response")" != "true" ]]; then
+            echo "::error::Unable to list D1 databases (HTTP $code)."
+            jq -r '.errors[]?.message // empty' "$response"
+            rm -f "$response"
+            exit 1
+          fi
+
+          db="$(jq -c '[.result[] | select(.name=="global-tool-radar-db")] | first // empty' "$response")"
+          rm -f "$response"
+          if [[ -z "$db" ]]; then
+            echo "::error::Database global-tool-radar-db was not found in this Cloudflare account."
+            exit 1
+          fi
+          db_id="$(jq -r '.uuid' <<< "$db")"
+          echo "Found database: global-tool-radar-db"
+          echo "Database UUID: $db_id" >> "$GITHUB_STEP_SUMMARY"
+
+          sql='SELECT name FROM sqlite_master WHERE type = "table" AND name IN ("automation_runs", "sources", "raw_items", "needs", "collection_runs") ORDER BY name;'
+          body="$(jq -n --arg sql "$sql" '{sql:$sql}')"
+          query_response="$(mktemp)"
+          query_code="$(curl --silent --show-error --output "$query_response" --write-out '%{http_code}' \
+            --request POST \
+            --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            --header "Content-Type: application/json" \
+            --data "$body" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database/$db_id/query")"
+          if [[ "$query_code" != "200" ]] || [[ "$(jq -r '.success // false' "$query_response")" != "true" ]]; then
+            echo "::error::D1 schema inspection failed (HTTP $query_code)."
+            jq -r '.errors[]?.message // empty' "$query_response"
+            rm -f "$query_response"
+            exit 1
+          fi
+
+          echo "Production D1 table check:"
+          jq -r '[.result[]?.results[]?.name] | unique | .[]' "$query_response"
+          jq -r '[.result[]?.results[]?.name] | unique | .[]' "$query_response" >> "$GITHUB_STEP_SUMMARY"
+          rm -f "$query_response"
+          echo "Inspection completed. No database rows were modified."
