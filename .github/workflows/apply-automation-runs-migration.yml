@@ -1,0 +1,103 @@
+name: Apply Automation Run History Migration
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apply-migration:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Apply idempotent automation_runs migration
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          : "${CLOUDFLARE_API_TOKEN:?Missing CLOUDFLARE_API_TOKEN}"
+          : "${CLOUDFLARE_ACCOUNT_ID:?Missing CLOUDFLARE_ACCOUNT_ID}"
+
+          databases="$(mktemp)"
+          code="$(curl --silent --show-error --output "$databases" --write-out '%{http_code}' \
+            --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database?per_page=100")"
+          if [[ "$code" != "200" ]] || [[ "$(jq -r '.success // false' "$databases")" != "true" ]]; then
+            echo "::error::Unable to list D1 databases (HTTP $code)."
+            jq -r '.errors[]?.message // empty' "$databases"
+            exit 1
+          fi
+          db_id="$(jq -r '[.result[] | select(.name=="global-tool-radar-db")][0].uuid // empty' "$databases")"
+          rm -f "$databases"
+          if [[ -z "$db_id" ]]; then
+            echo "::error::global-tool-radar-db was not found."
+            exit 1
+          fi
+          echo "Target database verified: global-tool-radar-db"
+          echo "Database UUID: $db_id" >> "$GITHUB_STEP_SUMMARY"
+
+          run_sql() {
+            local sql="$1"
+            local response
+            response="$(mktemp)"
+            local body
+            body="$(jq -n --arg sql "$sql" '{sql:$sql}')"
+            local status
+            status="$(curl --silent --show-error --output "$response" --write-out '%{http_code}' \
+              --request POST \
+              --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+              --header "Content-Type: application/json" \
+              --data "$body" \
+              "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database/$db_id/query")"
+            if [[ "$status" != "200" ]] || [[ "$(jq -r '.success // false' "$response")" != "true" ]]; then
+              echo "::error::D1 migration statement failed (HTTP $status)."
+              jq -r '.errors[]?.message // empty' "$response"
+              rm -f "$response"
+              return 1
+            fi
+            rm -f "$response"
+          }
+
+          existing="$(mktemp)"
+          body="$(jq -n --arg sql "SELECT name FROM sqlite_master WHERE type='table' AND name='automation_runs';" '{sql:$sql}')"
+          status="$(curl --silent --show-error --output "$existing" --write-out '%{http_code}' \
+            --request POST \
+            --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            --header "Content-Type: application/json" \
+            --data "$body" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database/$db_id/query")"
+          if [[ "$status" != "200" ]] || [[ "$(jq -r '.success // false' "$existing")" != "true" ]]; then
+            echo "::error::Unable to inspect automation_runs (HTTP $status)."
+            jq -r '.errors[]?.message // empty' "$existing"
+            exit 1
+          fi
+          table_exists="$(jq -r '[.result[]?.results[]?.name] | any(. == "automation_runs")' "$existing")"
+          rm -f "$existing"
+
+          if [[ "$table_exists" == "true" ]]; then
+            echo "automation_runs already exists; no table creation needed."
+          else
+            echo "automation_runs is missing; applying migration 0003."
+            run_sql "CREATE TABLE IF NOT EXISTS automation_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, task_name TEXT NOT NULL, trigger_source TEXT NOT NULL DEFAULT 'cron', status TEXT NOT NULL CHECK (status IN ('running','success','partial','failed','skipped')), started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, finished_at TEXT, summary_json TEXT, error_text TEXT);"
+          fi
+
+          run_sql "CREATE INDEX IF NOT EXISTS idx_automation_runs_task_started ON automation_runs (task_name, started_at DESC);"
+          run_sql "CREATE INDEX IF NOT EXISTS idx_automation_runs_status_started ON automation_runs (status, started_at DESC);"
+
+          verify="$(mktemp)"
+          body="$(jq -n --arg sql "SELECT name FROM sqlite_master WHERE type='table' AND name='automation_runs';" '{sql:$sql}')"
+          status="$(curl --silent --show-error --output "$verify" --write-out '%{http_code}' \
+            --request POST \
+            --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            --header "Content-Type: application/json" \
+            --data "$body" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database/$db_id/query")"
+          if [[ "$status" != "200" ]] || [[ "$(jq -r '.success // false' "$verify")" != "true" ]] || [[ "$(jq -r '[.result[]?.results[]?.name] | any(. == "automation_runs")' "$verify")" != "true" ]]; then
+            echo "::error::automation_runs verification failed."
+            exit 1
+          fi
+          rm -f "$verify"
+          echo "PASS: automation_runs and both indexes are present."
+          echo "Migration 0003 applied and verified. No existing application rows were changed." >> "$GITHUB_STEP_SUMMARY"
