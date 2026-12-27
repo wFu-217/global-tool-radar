@@ -1,0 +1,17 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "global-tool-radar-api",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-14",
+  "keep_vars": true,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "global-tool-radar-db",
+      "database_id": "5cd019f4-475e-4507-a8ff-b5431a1e7481"
+    }
+  ],
+  "triggers": {
+    "crons": ["0 */6 * * *"]
+  }
+}
