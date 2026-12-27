@@ -593,7 +593,7 @@ async function collectGitHubIssues(env, options = {}) {
       delete config.rate_limit_reset_at;
      await env.DB.prepare("UPDATE sources SET config=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(JSON.stringify(config),source.id).run();
      let autoReview=null,autoReviewError=null;
-     if(insertedCount>0){try{autoReview=await runRuleBasedAutoReview(env)}catch(reviewError){autoReviewError=String(reviewError?.message||reviewError).slice(0,500);console.error("Post-collection auto-review failed:",reviewError)}}
+     if(insertedCount>0&&!options.skipAutoReview){try{autoReview=await runRuleBasedAutoReview(env)}catch(reviewError){autoReviewError=String(reviewError?.message||reviewError).slice(0,500);console.error("Post-collection auto-review failed:",reviewError)}}
      return json({success:true,repositories:repositories.length,found,inserted:insertedCount,duplicates,has_more:hasMore,rate_limit_remaining:rateRemaining===null?null:Number(rateRemaining),source_id:source.id,auto_review:autoReview,auto_review_error:autoReviewError},200,{"Cache-Control":"no-store"});
     }catch(e){
      console.error("GitHub Issues collection error:",e);
@@ -616,7 +616,7 @@ export default {
    const summary={started_at:startedAt,github_collection:null,rule_based_auto_review:null,similarity_review:null};
    const errors=[];
    try {
-    const collectionResponse=await collectGitHubIssues(env,{scheduled:true});
+    const collectionResponse=await collectGitHubIssues(env,{scheduled:true,skipAutoReview:true});
     summary.github_collection=await collectionResponse.json();
     if(!collectionResponse.ok) errors.push("github_collection: "+String(summary.github_collection?.error||"HTTP "+collectionResponse.status).slice(0,500));
     console.log("Scheduled GitHub collection completed:",JSON.stringify(summary.github_collection));
