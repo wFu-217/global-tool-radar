@@ -1,0 +1,48 @@
+name: Inspect Production Worker Configuration
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect-worker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read non-secret Worker settings and binding names
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WORKER_NAME: global-tool-radar-api
+        run: |
+          set -euo pipefail
+          if [[ -z "${CLOUDFLARE_API_TOKEN:-}" || -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]]; then
+            echo "::error::Required Cloudflare repository secrets are missing."
+            exit 1
+          fi
+
+          response_file="$(mktemp)"
+          http_code="$(curl --silent --show-error --output "$response_file" --write-out '%{http_code}' \
+            --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            --header "Content-Type: application/json" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER_NAME/settings")"
+
+          api_success="$(jq -r '.success // false' "$response_file")"
+          if [[ "$http_code" != "200" || "$api_success" != "true" ]]; then
+            jq '{success, errors}' "$response_file"
+            rm -f "$response_file"
+            echo "::error::Unable to read Worker settings (HTTP $http_code)."
+            exit 1
+          fi
+
+          echo "Worker: $WORKER_NAME"
+          jq -r '"Compatibility date: " + (.result.compatibility_date // "not reported")' "$response_file"
+          jq -r '"Compatibility flags: " + ((.result.compatibility_flags // []) | join(", "))' "$response_file"
+          jq -r '"Usage model: " + (.result.usage_model // "not reported")' "$response_file"
+          echo "Bindings (names and types only; secret values are never printed):"
+          jq -r '.result.bindings // [] | .[] | if .type == "d1" then " - " + .name + " [d1] database_id=" + (.database_id // .id // "not reported") else " - " + .name + " [" + .type + "]" end' "$response_file"
+          echo "Secret binding names, if any:"
+          jq -r '.result.bindings // [] | .[] | select(.type == "secret_text") | " - " + .name' "$response_file"
+          rm -f "$response_file"
