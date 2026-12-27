@@ -526,6 +526,81 @@ async function adminJson(request, env, data, status=200) {
   if (!await requireAdmin(request, env)) return json({success:false,error:"Unauthorized"},401,{"Cache-Control":"no-store"});
   return json(data,status,{"Cache-Control":"no-store"});
 }
+async function collectGitHubIssues(env, options = {}) {
+ const scheduled = options.scheduled === true;
+    try{
+     const sourceName="GitHub Issues - Official API";
+     /** @type {any} */
+     let source=await env.DB.prepare("SELECT id,config,is_active FROM sources WHERE name=? AND platform=? LIMIT 1").bind(sourceName,"GitHub").first();
+     if(!source){
+      const inserted=await env.DB.prepare("INSERT INTO sources (name,platform,source_url,source_type,is_active,config) VALUES (?,?,?,?,?,?)").bind(sourceName,"GitHub","https://api.github.com/repos","api",1,JSON.stringify({repositories:[]})).run();
+      source=await env.DB.prepare("SELECT id,config,is_active FROM sources WHERE id=?").bind(inserted.meta.last_row_id).first();
+     }
+     if(!source)return json({success:false,error:"Unable to initialize GitHub Issues source"},500,{"Cache-Control":"no-store"});
+     /** @type {Record<string, any>} */
+     let config={};try{config=JSON.parse(source.config||"{}")}catch{config={}}
+     if(scheduled && Number(source.is_active)!==1) return json({success:true,skipped:true,reason:"source_disabled"},200,{"Cache-Control":"no-store"});
+     if(scheduled){
+      const intervalMinutes=Math.min(10080,Math.max(60,Number(config.collection_interval_minutes)||360));
+      const last=Date.parse(config.last_collected_at||"");
+      if(Number.isFinite(last)&&Date.now()-last<intervalMinutes*60000) return json({success:true,skipped:true,reason:"not_due",next_due_at:new Date(last+intervalMinutes*60000).toISOString()},200,{"Cache-Control":"no-store"});
+      const resetAt=Number(config.rate_limit_reset_at)||0;
+      if(resetAt>Date.now()/1000) return json({success:true,skipped:true,reason:"rate_limit_backoff",retry_at:new Date(resetAt*1000).toISOString()},200,{"Cache-Control":"no-store"});
+     }
+     const repositories=Array.isArray(config.repositories)?[...new Set(config.repositories.map(x=>String(x||"").trim().toLowerCase()).filter(Boolean))]:[];
+     if(!repositories.length)return json({success:false,error:'GitHub source is ready but no repositories are configured. Edit its Configuration JSON to {"repositories":["owner/repo"]}; use up to 5 public repositories.'},400,{"Cache-Control":"no-store"});
+     if(repositories.length>5||repositories.some(x=>!/^[-a-z0-9_.]+\/[-a-z0-9_.]+$/i.test(x)))return json({success:false,error:"Configure 1–5 valid public repository names in owner/repo format."},400,{"Cache-Control":"no-store"});
+     const now=new Date(),nowIso=now.toISOString();
+     const since=config.last_collected_at&&Number.isFinite(Date.parse(config.last_collected_at))?new Date(config.last_collected_at):new Date(now.getTime()-7*86400000);
+     let found=0,insertedCount=0,duplicates=0,hasMore=false,rateRemaining=null;
+     for(const repository of repositories){
+      const apiUrl=new URL("https://api.github.com/repos/"+repository+"/issues");
+      apiUrl.searchParams.set("state","all");
+      apiUrl.searchParams.set("sort","updated");
+      apiUrl.searchParams.set("direction","desc");
+      apiUrl.searchParams.set("per_page","50");
+      apiUrl.searchParams.set("since",since.toISOString());
+      const response=await fetch(apiUrl.toString(),{headers:{"Accept":"application/vnd.github+json","User-Agent":"GlobalToolRadar/1.0 (public issue metadata collector)","X-GitHub-Api-Version":"2022-11-28",...(env.GITHUB_TOKEN?{Authorization:"Bearer "+env.GITHUB_TOKEN}:{})}});
+      rateRemaining=response.headers.get("x-ratelimit-remaining")??rateRemaining;
+      if(!response.ok){
+       const detail=(await response.text()).slice(0,1200);
+      if(response.status===429||(response.status===403&&response.headers.get("x-ratelimit-remaining")==="0")){const reset=Number(response.headers.get("x-ratelimit-reset"))||0;if(reset){config.rate_limit_reset_at=reset;await env.DB.prepare("UPDATE sources SET config=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(JSON.stringify(config),source.id).run();}}
+       const limited=response.status===429||(response.status===403&&(response.headers.get("x-ratelimit-remaining")==="0"||response.headers.has("retry-after")||/rate limit|secondary rate limit|abuse detection/i.test(detail)));
+       return json({success:false,error:limited?"GitHub API rate limit reached; stop collection and wait for the reset.":"GitHub API returned HTTP "+response.status,api_error_detail:detail,rate_limit_remaining:rateRemaining,rate_limit_reset:response.headers.get("x-ratelimit-reset")},limited?429:502,{"Cache-Control":"no-store"});
+      }
+      const items=await response.json();
+      if(!Array.isArray(items))return json({success:false,error:"GitHub API returned an unexpected response"},502,{"Cache-Control":"no-store"});
+      found+=items.length;
+      if(/rel="next"/.test(response.headers.get("Link")||""))hasMore=true;
+      for(const item of items){
+       if(item.pull_request||!Number.isInteger(item.id)||!Number.isInteger(item.number)||!item.title||!item.html_url)continue;
+       const externalId="github:"+repository+"#"+item.number;
+       const exists=await env.DB.prepare("SELECT id FROM raw_items WHERE source_id=? AND external_id=? LIMIT 1").bind(source.id,externalId).first();
+       if(exists){duplicates++;continue;}
+       const user=item.user||{},labels=Array.isArray(item.labels)?item.labels.map(x=>typeof x==="string"?x:String(x?.name||"")).filter(Boolean):[];
+       const metadata={test_data:false,platform:"GitHub",repository,issue_id:item.id,issue_number:item.number,issue_url:item.html_url,author_login:user.login||"Unknown",author_profile_url:user.html_url||null,updated_at:item.updated_at||null,state:item.state||"unknown",labels,comment_count:Number(item.comments||0),api:"GitHub REST API 2022-11-28",attribution_required:true,attribution_text:"GitHub Issue from "+repository+"; original issue and author linked in source metadata.",content_rights_note:"Issue body was not collected. A repository code license does not automatically establish a license for issue text; link to the original issue and obtain permission or a clear license before reproducing user-generated text."};
+       const summary=["Repository: "+repository,"Issue: #"+item.number,"State: "+String(item.state||"unknown"),"Labels: "+labels.join(", "),"Comments: "+Number(item.comments||0)].join("\n");
+       await env.DB.prepare("INSERT INTO raw_items (source_id,external_id,title,content,item_url,author,published_at,collected_at,metadata,processing_status) VALUES (?,?,?,?,?,?,?,?,?,?)").bind(source.id,externalId,String(item.title).slice(0,1000),summary,item.html_url,String(user.login||"").slice(0,250),item.created_at||nowIso,nowIso,JSON.stringify(metadata),"pending").run();
+       insertedCount++;
+      }
+     }
+     config.repositories=repositories;
+     config.last_collected_at=nowIso;
+     config.last_collection_finished_at=nowIso;
+     config.last_found=found;
+     config.last_inserted=insertedCount;
+     config.last_rate_limit_remaining=rateRemaining===null?null:Number(rateRemaining);
+      delete config.rate_limit_reset_at;
+     await env.DB.prepare("UPDATE sources SET config=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(JSON.stringify(config),source.id).run();
+     let autoReview=null,autoReviewError=null;
+     if(insertedCount>0){try{autoReview=await runRuleBasedAutoReview(env)}catch(reviewError){autoReviewError=String(reviewError?.message||reviewError).slice(0,500);console.error("Post-collection auto-review failed:",reviewError)}}
+     return json({success:true,repositories:repositories.length,found,inserted:insertedCount,duplicates,has_more:hasMore,rate_limit_remaining:rateRemaining===null?null:Number(rateRemaining),source_id:source.id,auto_review:autoReview,auto_review_error:autoReviewError},200,{"Cache-Control":"no-store"});
+    }catch(e){
+     console.error("GitHub Issues collection error:",e);
+     return json({success:false,error:"Unable to collect GitHub Issues"},500,{"Cache-Control":"no-store"});
+    }
+   }
+
 export default {
  async scheduled(controller,env,ctx) {
   const task=(async()=>{
@@ -538,8 +613,17 @@ export default {
    } catch(error) {
     console.error("Automation run history is unavailable; continuing scheduled work:",error);
    }
-   const summary={started_at:startedAt,rule_based_auto_review:null,similarity_review:null};
+   const summary={started_at:startedAt,github_collection:null,rule_based_auto_review:null,similarity_review:null};
    const errors=[];
+   try {
+    const collectionResponse=await collectGitHubIssues(env,{scheduled:true});
+    summary.github_collection=await collectionResponse.json();
+    if(!collectionResponse.ok) errors.push("github_collection: "+String(summary.github_collection?.error||"HTTP "+collectionResponse.status).slice(0,500));
+    console.log("Scheduled GitHub collection completed:",JSON.stringify(summary.github_collection));
+   } catch(error) {
+    errors.push("github_collection: "+String(error?.message||error).slice(0,500));
+    console.error("Scheduled GitHub collection failed:",error);
+   }
    try {
     summary.rule_based_auto_review=await runRuleBasedAutoReview(env);
     console.log("Scheduled rule-based auto-review completed:",JSON.stringify(summary.rule_based_auto_review));
@@ -842,69 +926,7 @@ export default {
      return json({success:true,version,processed,remaining:Number(remaining?.total||0),category_counts:categoryCounts,review_status_changed:false,needs_created:0},200,{"Cache-Control":"no-store"});
     }catch(e){console.error("Real item screening failed:",e);return json({success:false,error:"Unable to screen real Raw Items"},500,{"Cache-Control":"no-store"})}
    }
-   if(path==="/api/admin/collect-github-issues"&&method==="POST"){
-    try{
-     const sourceName="GitHub Issues - Official API";
-     /** @type {any} */
-     let source=await env.DB.prepare("SELECT id,config FROM sources WHERE name=? AND platform=? LIMIT 1").bind(sourceName,"GitHub").first();
-     if(!source){
-      const inserted=await env.DB.prepare("INSERT INTO sources (name,platform,source_url,source_type,is_active,config) VALUES (?,?,?,?,?,?)").bind(sourceName,"GitHub","https://api.github.com/repos","api",1,JSON.stringify({repositories:[]})).run();
-      source=await env.DB.prepare("SELECT id,config FROM sources WHERE id=?").bind(inserted.meta.last_row_id).first();
-     }
-     if(!source)return json({success:false,error:"Unable to initialize GitHub Issues source"},500,{"Cache-Control":"no-store"});
-     /** @type {Record<string, any>} */
-     let config={};try{config=JSON.parse(source.config||"{}")}catch{config={}}
-     const repositories=Array.isArray(config.repositories)?[...new Set(config.repositories.map(x=>String(x||"").trim().toLowerCase()).filter(Boolean))]:[];
-     if(!repositories.length)return json({success:false,error:'GitHub source is ready but no repositories are configured. Edit its Configuration JSON to {"repositories":["owner/repo"]}; use up to 5 public repositories.'},400,{"Cache-Control":"no-store"});
-     if(repositories.length>5||repositories.some(x=>!/^[-a-z0-9_.]+\/[-a-z0-9_.]+$/i.test(x)))return json({success:false,error:"Configure 1–5 valid public repository names in owner/repo format."},400,{"Cache-Control":"no-store"});
-     const now=new Date(),nowIso=now.toISOString();
-     const since=config.last_collected_at&&Number.isFinite(Date.parse(config.last_collected_at))?new Date(config.last_collected_at):new Date(now.getTime()-7*86400000);
-     let found=0,insertedCount=0,duplicates=0,hasMore=false,rateRemaining=null;
-     for(const repository of repositories){
-      const apiUrl=new URL("https://api.github.com/repos/"+repository+"/issues");
-      apiUrl.searchParams.set("state","all");
-      apiUrl.searchParams.set("sort","updated");
-      apiUrl.searchParams.set("direction","desc");
-      apiUrl.searchParams.set("per_page","50");
-      apiUrl.searchParams.set("since",since.toISOString());
-      const response=await fetch(apiUrl.toString(),{headers:{"Accept":"application/vnd.github+json","User-Agent":"GlobalToolRadar/1.0 (public issue metadata collector)","X-GitHub-Api-Version":"2022-11-28",...(env.GITHUB_TOKEN?{Authorization:"Bearer "+env.GITHUB_TOKEN}:{})}});
-      rateRemaining=response.headers.get("x-ratelimit-remaining")??rateRemaining;
-      if(!response.ok){
-       const detail=(await response.text()).slice(0,1200);
-       const limited=response.status===429||(response.status===403&&(response.headers.get("x-ratelimit-remaining")==="0"||response.headers.has("retry-after")||/rate limit|secondary rate limit|abuse detection/i.test(detail)));
-       return json({success:false,error:limited?"GitHub API rate limit reached; stop collection and wait for the reset.":"GitHub API returned HTTP "+response.status,api_error_detail:detail,rate_limit_remaining:rateRemaining,rate_limit_reset:response.headers.get("x-ratelimit-reset")},limited?429:502,{"Cache-Control":"no-store"});
-      }
-      const items=await response.json();
-      if(!Array.isArray(items))return json({success:false,error:"GitHub API returned an unexpected response"},502,{"Cache-Control":"no-store"});
-      found+=items.length;
-      if(/rel="next"/.test(response.headers.get("Link")||""))hasMore=true;
-      for(const item of items){
-       if(item.pull_request||!Number.isInteger(item.id)||!Number.isInteger(item.number)||!item.title||!item.html_url)continue;
-       const externalId="github:"+repository+"#"+item.number;
-       const exists=await env.DB.prepare("SELECT id FROM raw_items WHERE source_id=? AND external_id=? LIMIT 1").bind(source.id,externalId).first();
-       if(exists){duplicates++;continue;}
-       const user=item.user||{},labels=Array.isArray(item.labels)?item.labels.map(x=>typeof x==="string"?x:String(x?.name||"")).filter(Boolean):[];
-       const metadata={test_data:false,platform:"GitHub",repository,issue_id:item.id,issue_number:item.number,issue_url:item.html_url,author_login:user.login||"Unknown",author_profile_url:user.html_url||null,updated_at:item.updated_at||null,state:item.state||"unknown",labels,comment_count:Number(item.comments||0),api:"GitHub REST API 2022-11-28",attribution_required:true,attribution_text:"GitHub Issue from "+repository+"; original issue and author linked in source metadata.",content_rights_note:"Issue body was not collected. A repository code license does not automatically establish a license for issue text; link to the original issue and obtain permission or a clear license before reproducing user-generated text."};
-       const summary=["Repository: "+repository,"Issue: #"+item.number,"State: "+String(item.state||"unknown"),"Labels: "+labels.join(", "),"Comments: "+Number(item.comments||0)].join("\n");
-       await env.DB.prepare("INSERT INTO raw_items (source_id,external_id,title,content,item_url,author,published_at,collected_at,metadata,processing_status) VALUES (?,?,?,?,?,?,?,?,?,?)").bind(source.id,externalId,String(item.title).slice(0,1000),summary,item.html_url,String(user.login||"").slice(0,250),item.created_at||nowIso,nowIso,JSON.stringify(metadata),"pending").run();
-       insertedCount++;
-      }
-     }
-     config.repositories=repositories;
-     config.last_collected_at=nowIso;
-     config.last_collection_finished_at=nowIso;
-     config.last_found=found;
-     config.last_inserted=insertedCount;
-     config.last_rate_limit_remaining=rateRemaining===null?null:Number(rateRemaining);
-     await env.DB.prepare("UPDATE sources SET config=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(JSON.stringify(config),source.id).run();
-     let autoReview=null,autoReviewError=null;
-     if(insertedCount>0){try{autoReview=await runRuleBasedAutoReview(env)}catch(reviewError){autoReviewError=String(reviewError?.message||reviewError).slice(0,500);console.error("Post-collection auto-review failed:",reviewError)}}
-     return json({success:true,repositories:repositories.length,found,inserted:insertedCount,duplicates,has_more:hasMore,rate_limit_remaining:rateRemaining===null?null:Number(rateRemaining),source_id:source.id,auto_review:autoReview,auto_review_error:autoReviewError},200,{"Cache-Control":"no-store"});
-    }catch(e){
-     console.error("GitHub Issues collection error:",e);
-     return json({success:false,error:"Unable to collect GitHub Issues"},500,{"Cache-Control":"no-store"});
-    }
-   }
+   if(path==="/api/admin/collect-github-issues"&&method==="POST"){ return await collectGitHubIssues(env); }
    if(path==="/api/admin/collect-stackexchange"&&method==="POST"){
     try {
      const sourceName="Stack Overflow - Official API";
