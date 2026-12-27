@@ -2,6 +2,8 @@ name: Inspect Scheduled Automation Runs
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "5 */6 * * *"
 
 permissions:
   contents: read
@@ -88,7 +90,7 @@ jobs:
             jq -r '
               .result[]?.results[]?
               | (.summary_json | if . == null then {} else (try fromjson catch {}) end) as $s
-              | "| (.id) | (.status) | (.started_at) | (.finished_at // "—") | (
+              | "| \\(.id) | \\(.status) | \\(.started_at) | \\(.finished_at // "—") | (
                   if $s.github_collection then
                     "($s.github_collection.found // 0) / ($s.github_collection.inserted // 0)"
                   else "—" end
@@ -102,6 +104,6 @@ jobs:
           echo "Recent automation run records: $count"
           jq -r '
             .result[]?.results[]?
-            | "Run #(.id): status=(.status), started=(.started_at), finished=(.finished_at // "pending"), has_error=(.has_error == 1)"
+            | "Run #\\(.id): status=\\(.status), started=\\(.started_at), finished=\\(.finished_at // "pending"), has_error=\\(.has_error == 1)"
           ' "$response"
           rm -f "$response"
