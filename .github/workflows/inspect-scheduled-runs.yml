@@ -104,9 +104,8 @@ jobs:
                 ]
               | @tsv
             ' "$response" | while IFS=$'\\t' read -r run_id run_status started finished collection auto_review similarity has_error; do
-              printf '| %s | %s | %s | %s | %s | %s | %s | %s |\\n' \
-                "$run_id" "$run_status" "$started" "$finished" "$collection" "$auto_review" "$similarity" "$has_error" \
-                >> "$GITHUB_STEP_SUMMARY"
+              row="| $run_id | $run_status | $started | $finished | $collection | $auto_review | $similarity | $has_error |"
+              printf '%s\\n' "$row" | tee -a "$GITHUB_STEP_SUMMARY"
             done
           fi
 
