@@ -89,15 +89,25 @@ jobs:
           else
             jq -r '
               .result[]?.results[]?
-              | (.summary_json | if . == null then {} else (try fromjson catch {}) end) as $s
-              | "| \(.id) | \(.status) | \(.started_at) | \(.finished_at // "—") | (
-                  if $s.github_collection then
-                    "\($s.github_collection.found // 0) / \($s.github_collection.inserted // 0)"
-                  else "—" end
-                ) | ($s.rule_based_auto_review.processed // 0) | ($s.similarity_review.scanned // 0) | (
-                  if .has_error == 1 then "Yes" else "No" end
-                ) |"
-            ' "$response" >> "$GITHUB_STEP_SUMMARY"
+              | (try (.summary_json | fromjson) catch {}) as $s
+              | [
+                  (.id | tostring),
+                  .status,
+                  .started_at,
+                  (.finished_at // "—"),
+                  (if $s.github_collection then
+                    (($s.github_collection.found // 0 | tostring) + " / " + ($s.github_collection.inserted // 0 | tostring))
+                   else "—" end),
+                  ($s.rule_based_auto_review.processed // 0 | tostring),
+                  ($s.similarity_review.scanned // 0 | tostring),
+                  (if .has_error == 1 then "Yes" else "No" end)
+                ]
+              | @tsv
+            ' "$response" | while IFS=$'\\t' read -r run_id run_status started finished collection auto_review similarity has_error; do
+              printf '| %s | %s | %s | %s | %s | %s | %s | %s |\\n' \
+                "$run_id" "$run_status" "$started" "$finished" "$collection" "$auto_review" "$similarity" "$has_error" \
+                >> "$GITHUB_STEP_SUMMARY"
+            done
           fi
 
           echo ""
