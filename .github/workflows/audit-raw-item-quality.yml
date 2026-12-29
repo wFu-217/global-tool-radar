@@ -71,6 +71,8 @@ jobs:
           echo "### 1. Items by source and human-review status" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           source_rows="$(query_d1 "Source distribution" "SELECT COALESCE(s.name,'Unknown') AS source_name, COALESCE(s.platform,'unknown') AS platform, COUNT(*) AS total, SUM(CASE WHEN r.review_status='unreviewed' THEN 1 ELSE 0 END) AS unreviewed, SUM(CASE WHEN r.review_status='accepted' THEN 1 ELSE 0 END) AS accepted, SUM(CASE WHEN r.review_status='rejected' THEN 1 ELSE 0 END) AS rejected, SUM(CASE WHEN r.review_status='duplicate' THEN 1 ELSE 0 END) AS duplicate FROM raw_items r LEFT JOIN sources s ON s.id=r.source_id WHERE (NOT json_valid(r.metadata) OR COALESCE(json_extract(r.metadata,'$.test_data'),0)<>1) GROUP BY s.id,s.name,s.platform ORDER BY total DESC;")"
+          echo "SOURCE_DISTRIBUTION_JSON"
+          echo "$source_rows"
           if [[ -n "$source_rows" ]]; then
             echo "| Source | Platform | Total | Unreviewed | Accepted | Rejected | Duplicate |" >> "$GITHUB_STEP_SUMMARY"
             echo "|---|---|---:|---:|---:|---:|---:|" >> "$GITHUB_STEP_SUMMARY"
@@ -83,6 +85,8 @@ jobs:
           echo "### 2. Screening and auto-review recommendation distribution" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           classification_rows="$(query_d1 "Screening distribution" "SELECT COALESCE(json_extract(r.metadata,'$.screening.signal_type'),'not_screened') AS signal_type, COALESCE(json_extract(r.metadata,'$.screening.category'),'uncategorized') AS category, COALESCE(json_extract(r.metadata,'$.auto_review.recommendation'),'not_reviewed') AS recommendation, COUNT(*) AS total FROM raw_items r WHERE (NOT json_valid(r.metadata) OR COALESCE(json_extract(r.metadata,'$.test_data'),0)<>1) GROUP BY signal_type,category,recommendation ORDER BY total DESC LIMIT 40;")"
+          echo "SCREENING_DISTRIBUTION_JSON"
+          echo "$classification_rows"
           if [[ -n "$classification_rows" ]]; then
             echo "| Signal | Category | Auto-review recommendation | Count |" >> "$GITHUB_STEP_SUMMARY"
             echo "|---|---|---|---:|" >> "$GITHUB_STEP_SUMMARY"
@@ -95,6 +99,8 @@ jobs:
           echo "### 3. Latest 25 collected items" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           recent_rows="$(query_d1 "Recent raw items" "SELECT r.id, r.title, COALESCE(s.name,'Unknown') AS source_name, r.review_status, COALESCE(json_extract(r.metadata,'$.screening.signal_type'),'not_screened') AS signal_type, COALESCE(json_extract(r.metadata,'$.auto_review.recommendation'),'not_reviewed') AS recommendation, COALESCE(json_extract(r.metadata,'$.similarity_review.status'),'not_checked') AS similarity_status, r.item_url FROM raw_items r LEFT JOIN sources s ON s.id=r.source_id WHERE (NOT json_valid(r.metadata) OR COALESCE(json_extract(r.metadata,'$.test_data'),0)<>1) ORDER BY r.id DESC LIMIT 25;")"
+          echo "LATEST_ITEMS_JSON"
+          echo "$recent_rows"
           if [[ -n "$recent_rows" ]]; then
             echo "| ID | Title | Source | Review | Signal | Recommendation | Similarity |" >> "$GITHUB_STEP_SUMMARY"
             echo "|---:|---|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
