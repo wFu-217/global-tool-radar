@@ -199,6 +199,25 @@ function classifyRealDemandItem(item) {
 }
 
 
+async function runRuleBasedScreening(env,limit=500){
+ const version="v1";
+ const batchLimit=Math.max(1,Math.min(500,Number(limit)||500));
+ const pending=await env.DB.prepare("SELECT id,title,content,metadata FROM raw_items WHERE (NOT json_valid(metadata) OR COALESCE(json_extract(metadata,'$.test_data'),0)<>1) AND (NOT json_valid(metadata) OR json_extract(metadata,'$.screening.version') IS NULL OR json_extract(metadata,'$.screening.version')<>?) ORDER BY id DESC LIMIT ?").bind(version,batchLimit).all();
+ const categoryCounts={};let processed=0;
+ for(const item of pending.results||[]){
+  let metadata={};try{metadata=item.metadata?JSON.parse(item.metadata):{}}catch{metadata={}}
+  if(metadata.test_data===true||metadata.test_data===1)continue;
+  const screening=classifyRealDemandItem(item);
+  metadata.screening=screening;
+  await env.DB.prepare("UPDATE raw_items SET metadata=? WHERE id=?").bind(JSON.stringify(metadata),item.id).run();
+  categoryCounts[screening.category]=(categoryCounts[screening.category]||0)+1;
+  processed++;
+ }
+ const remaining=await env.DB.prepare("SELECT COUNT(*) AS total FROM raw_items WHERE (NOT json_valid(metadata) OR COALESCE(json_extract(metadata,'$.test_data'),0)<>1) AND (NOT json_valid(metadata) OR json_extract(metadata,'$.screening.version') IS NULL OR json_extract(metadata,'$.screening.version')<>?)").bind(version).first();
+ return {version,processed,remaining:Number(remaining?.total||0),category_counts:categoryCounts,review_status_changed:false,needs_created:0};
+}
+
+
 function autoReviewTokens(value){return [...new Set(String(value||"").toLowerCase().replace(/https?:\/\/\S+/g," ").match(/[a-z0-9]{3,}/g)||[])].filter(x=>!["the","and","for","with","from","that","this","when","then","does","not","are","was","were","has","have","into","after","before","issue","please","would","could","should"].includes(x))}
 function autoReviewSimilarity(a,b){const A=new Set(autoReviewTokens(a)),B=new Set(autoReviewTokens(b));if(!A.size||!B.size)return 0;let n=0;for(const x of A)if(B.has(x))n++;return n/(A.size+B.size-n)}
 
@@ -613,7 +632,7 @@ export default {
    } catch(error) {
     console.error("Automation run history is unavailable; continuing scheduled work:",error);
    }
-   const summary={started_at:startedAt,github_collection:null,rule_based_auto_review:null,similarity_review:null};
+   const summary={started_at:startedAt,github_collection:null,screening:null,rule_based_auto_review:null,similarity_review:null};
    const errors=[];
    try {
     const collectionResponse=await collectGitHubIssues(env,{scheduled:true,skipAutoReview:true});
@@ -623,6 +642,13 @@ export default {
    } catch(error) {
     errors.push("github_collection: "+String(error?.message||error).slice(0,500));
     console.error("Scheduled GitHub collection failed:",error);
+   }
+   try {
+    summary.screening=await runRuleBasedScreening(env,500);
+    console.log("Scheduled real-item screening completed:",JSON.stringify(summary.screening));
+   } catch(error) {
+    errors.push("screening: "+String(error?.message||error).slice(0,500));
+    console.error("Scheduled real-item screening failed:",error);
    }
    try {
     summary.rule_based_auto_review=await runRuleBasedAutoReview(env);
@@ -638,7 +664,7 @@ export default {
     errors.push("similarity_review: "+String(error?.message||error).slice(0,500));
     console.error("Scheduled similarity review failed:",error);
    }
-   const status=errors.length===0?"success":(summary.rule_based_auto_review||summary.similarity_review?"partial":"failed");
+   const status=errors.length===0?"success":(summary.screening||summary.rule_based_auto_review||summary.similarity_review?"partial":"failed");
    try {
     if(runId!==null) await env.DB.prepare("UPDATE automation_runs SET status=?,finished_at=?,summary_json=?,error_text=? WHERE id=?")
      .bind(status,new Date().toISOString(),JSON.stringify(summary),errors.length?errors.join("\\n"):null,runId).run();
@@ -909,21 +935,8 @@ export default {
    if(path==="/api/admin/auto-review-single-item"&&method==="POST"){try{const body=await request.json();const id=Number(body?.id);if(!Number.isSafeInteger(id)||id<1)return json({success:false,error:"A valid positive Raw Item ID is required"},400,{"Cache-Control":"no-store"});const result=await runRuleBasedAutoReview(env,id);return json({success:true,version:"v1",...result},200,{"Cache-Control":"no-store"})}catch(e){console.error("Single-item rule-based auto-review failed:",e);return json({success:false,error:"Unable to run single-item auto-review"},500,{"Cache-Control":"no-store"})}}
    if(path==="/api/admin/screen-raw-items"&&method==="POST"){
     try{
-     const version="v1";
-     const pending=await env.DB.prepare("SELECT id,title,content,metadata FROM raw_items WHERE (NOT json_valid(metadata) OR COALESCE(json_extract(metadata,'$.test_data'),0)<>1) AND (NOT json_valid(metadata) OR json_extract(metadata,'$.screening.version') IS NULL OR json_extract(metadata,'$.screening.version')<>?) ORDER BY id DESC LIMIT 200").bind(version).all();
-     const categoryCounts={};let processed=0;
-     for(const item of pending.results||[]){
-      /** @type {Record<string, any>} */
-      let metadata={};try{metadata=item.metadata?JSON.parse(item.metadata):{}}catch{metadata={}}
-      if(metadata.test_data===true||metadata.test_data===1)continue;
-      const screening=classifyRealDemandItem(item);
-      metadata.screening=screening;
-      await env.DB.prepare("UPDATE raw_items SET metadata=? WHERE id=?").bind(JSON.stringify(metadata),item.id).run();
-      categoryCounts[screening.category]=(categoryCounts[screening.category]||0)+1;
-      processed++;
-     }
-     const remaining=await env.DB.prepare("SELECT COUNT(*) AS total FROM raw_items WHERE (NOT json_valid(metadata) OR COALESCE(json_extract(metadata,'$.test_data'),0)<>1) AND (NOT json_valid(metadata) OR json_extract(metadata,'$.screening.version') IS NULL OR json_extract(metadata,'$.screening.version')<>?)").bind(version).first();
-     return json({success:true,version,processed,remaining:Number(remaining?.total||0),category_counts:categoryCounts,review_status_changed:false,needs_created:0},200,{"Cache-Control":"no-store"});
+     const result=await runRuleBasedScreening(env,200);
+     return json({success:true,...result},200,{"Cache-Control":"no-store"});
     }catch(e){console.error("Real item screening failed:",e);return json({success:false,error:"Unable to screen real Raw Items"},500,{"Cache-Control":"no-store"})}
    }
    if(path==="/api/admin/collect-github-issues"&&method==="POST"){ return await collectGitHubIssues(env); }
