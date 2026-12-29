@@ -341,7 +341,7 @@ header{display:flex;justify-content:space-between;align-items:center;gap:12px;fl
 <button id="loginBtn" type="submit">Sign In</button></form><p id="loginMsg" class="msg"></p><a href="/" class="muted">Back to public website</a></section>
 <section id="app" class="hidden"><header><div><h1>Global Tool Radar</h1><p class="muted">Private Management Console</p></div><button id="logout" class="secondary">Sign Out</button></header>
 <div id="stats" class="grid"></div>
-<section class="card panel"><header><h2>Sources Management</h2><div><button id="collectStackOverflow" class="secondary">Collect Stack Overflow</button><button id="collectGitHubIssues" class="secondary">Collect GitHub Issues</button><button id="newSource">+ Add Source</button></div></header>
+<section class="card panel"><header><h2>Sources Management</h2><div><button id="collectStackOverflow" class="secondary">Collect Stack Overflow</button><button id="collectGitHubIssues" class="secondary">Collect GitHub Issues</button><button id="collectHackerNews" class="secondary">Collect Hacker News</button><button id="newSource">+ Add Source</button></div></header>
 <p class="muted">GitHub Issues collection uses an explicit repository allowlist. Edit the GitHub Issues source configuration as JSON, for example: {"repositories":["owner/repo"]}. Up to 5 repositories and 50 recent Issues per repository per run. Issue bodies are not stored.</p><p id="sourceMsg" class="msg"></p><p id="collectionMsg" class="msg"></p><div class="tablewrap"><table><thead><tr><th>ID</th><th>Source</th><th>Platform</th><th>Type</th><th>Status</th><th>Actions</th></tr></thead><tbody id="sourcesBody"></tbody></table></div>
 <section id="sourceEditor" class="card panel hidden"><h3 id="sourceEditorTitle">Add Source</h3><form id="sourceForm"><input type="hidden" name="id">
 <label>Name</label><input name="name" maxlength="200" required>
@@ -445,6 +445,16 @@ $("collectGitHubIssues").addEventListener("click", async () => {
   } finally {
     button.disabled = false;
   }
+});
+$("collectHackerNews").addEventListener("click", async () => {
+  const button=$("collectHackerNews");button.disabled=true;
+  $("collectionMsg").textContent="Collecting recent Ask HN and Show HN stories...";
+  try {
+    const result=await api("/api/admin/collect-hackernews",{method:"POST",body:JSON.stringify({})});
+    $("collectionMsg").textContent="Hacker News collection complete. Checked: "+Number(result.checked||0)+", valid stories: "+Number(result.found||0)+", inserted: "+Number(result.inserted||0)+", duplicates: "+Number(result.duplicates||0)+".";
+    await loadAll();
+  } catch(error) {$("collectionMsg").textContent=error.message;}
+  finally {button.disabled=false;}
 });
 async function loadSources(){try{$("sourceMsg").textContent="Loading...";const d=await api("/api/admin/sources");$("sourcesBody").innerHTML=d.data.map(x=>'<tr><td>'+x.id+'</td><td><strong>'+esc(x.name)+'</strong><br><span class="muted">'+esc(x.source_url||"")+'</span></td><td>'+esc(x.platform)+'</td><td>'+esc(x.source_type||"")+'</td><td>'+(x.is_active?'Enabled':'Disabled')+'</td><td class="actions"><button data-source-edit="'+x.id+'">Edit</button><button class="secondary" data-source-toggle="'+x.id+'" data-active="'+(x.is_active?1:0)+'">'+(x.is_active?'Disable':'Enable')+'</button></td></tr>').join("")||'<tr><td colspan="6">No sources configured.</td></tr>';$("sourceMsg").textContent="Showing "+d.data.length+" source(s)"}catch(e){$("sourceMsg").textContent=e.message}}
 $("newSource").onclick=()=>openSourceEditor();$("cancelSource").onclick=()=> $("sourceEditor").classList.add("hidden");
@@ -620,6 +630,72 @@ async function collectGitHubIssues(env, options = {}) {
     }
    }
 
+
+async function collectHackerNews(env, options = {}) {
+ const scheduled=options.scheduled===true;
+ try {
+  const sourceName="Hacker News - Official Firebase API";
+  let source=await env.DB.prepare("SELECT id,config,is_active FROM sources WHERE name=? AND platform=? LIMIT 1").bind(sourceName,"Hacker News").first();
+  if(!source){
+   const inserted=await env.DB.prepare("INSERT INTO sources (name,platform,source_url,source_type,is_active,config) VALUES (?,?,?,?,?,?)").bind(sourceName,"Hacker News","https://hacker-news.firebaseio.com/v0/","api",1,JSON.stringify({story_types:["ask","show"],max_stories_per_type:20,collection_interval_minutes:360})).run();
+   source=await env.DB.prepare("SELECT id,config,is_active FROM sources WHERE id=?").bind(inserted.meta.last_row_id).first();
+  }
+  if(!source)return json({success:false,error:"Unable to initialize Hacker News source"},500,{"Cache-Control":"no-store"});
+  let config={};try{config=JSON.parse(source.config||"{}")}catch{config={}}
+  if(scheduled&&Number(source.is_active)!==1)return json({success:true,skipped:true,reason:"source_disabled"},200,{"Cache-Control":"no-store"});
+  if(scheduled){
+   const intervalMinutes=Math.min(10080,Math.max(60,Number(config.collection_interval_minutes)||360));
+   const last=Date.parse(config.last_collected_at||"");
+   if(Number.isFinite(last)&&Date.now()-last<intervalMinutes*60000)return json({success:true,skipped:true,reason:"not_due",next_due_at:new Date(last+intervalMinutes*60000).toISOString()},200,{"Cache-Control":"no-store"});
+  }
+  const allowedTypes=["ask","show"];
+  const storyTypes=Array.isArray(config.story_types)?[...new Set(config.story_types.filter(x=>allowedTypes.includes(x)))]:allowedTypes;
+  if(!storyTypes.length)return json({success:false,error:"Configure story_types with ask and/or show"},400,{"Cache-Control":"no-store"});
+  const limit=Math.min(30,Math.max(5,Number(config.max_stories_per_type)||20));
+  const base="https://hacker-news.firebaseio.com/v0/";
+  const nowIso=new Date().toISOString();
+  let found=0,insertedCount=0,duplicates=0,checked=0;
+  const byType={};
+  const cleanText=value=>String(value||"").replace(/<[^>]*>/g," ").replace(/&amp;/g,"&").replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&#x27;|&#39;/g,"'").replace(/&quot;/g,'"').replace(/\s+/g," ").trim().slice(0,2500);
+  for(const type of storyTypes){
+   const listResponse=await fetch(base+type+"stories.json");
+   if(!listResponse.ok)throw new Error("Hacker News "+type+" stories endpoint returned HTTP "+listResponse.status);
+   const ids=await listResponse.json();
+   if(!Array.isArray(ids))throw new Error("Hacker News returned an invalid "+type+" story list");
+   let typeFound=0,typeInserted=0;
+   for(const id of ids.slice(0,limit)){
+    if(!Number.isInteger(id))continue;
+    checked++;
+    const itemResponse=await fetch(base+"item/"+id+".json");
+    if(!itemResponse.ok)continue;
+    const item=await itemResponse.json();
+    if(!item||item.deleted||item.dead||item.type!=="story"||!item.title)continue;
+    typeFound++;found++;
+    const externalId="hackernews:"+id;
+    const exists=await env.DB.prepare("SELECT id FROM raw_items WHERE source_id=? AND external_id=? LIMIT 1").bind(source.id,externalId).first();
+    if(exists){duplicates++;continue;}
+    const title=String(item.title).slice(0,1000);
+    const storyText=cleanText(item.text||"");
+    const storyUrl="https://news.ycombinator.com/item?id="+id;
+    const content=["Story type: "+type.toUpperCase(),"Score: "+Number(item.score||0),"Comments: "+Number(item.descendants||0),storyText?"Text: "+storyText:""].filter(Boolean).join("\n");
+    const metadata={test_data:false,platform:"Hacker News",story_id:id,story_type:type,story_url:"https://news.ycombinator.com/item?id="+id,external_url:item.url||null,author:String(item.by||"Unknown").slice(0,120),score:Number(item.score||0),comment_count:Number(item.descendants||0),published_at:item.time?new Date(Number(item.time)*1000).toISOString():null,api:"Official Hacker News Firebase API",attribution_required:true,attribution_text:"Hacker News story; open the original discussion for author and context.",content_rights_note:"Collected for internal demand discovery. Link to the original Hacker News discussion; do not republish user-submitted text without permission or a clear applicable license."};
+    await env.DB.prepare("INSERT INTO raw_items (source_id,external_id,title,content,item_url,author,published_at,collected_at,metadata,processing_status) VALUES (?,?,?,?,?,?,?,?,?,?)").bind(source.id,externalId,title,content,storyUrl,String(item.by||"").slice(0,250),item.time?new Date(Number(item.time)*1000).toISOString():nowIso,nowIso,JSON.stringify(metadata),"pending").run();
+    insertedCount++;typeInserted++;
+   }
+   byType[type]={found:typeFound,inserted:typeInserted,checked:Math.min(ids.length,limit)};
+  }
+  config.story_types=storyTypes;config.max_stories_per_type=limit;config.last_collected_at=nowIso;config.last_collection_finished_at=nowIso;config.last_found=found;config.last_inserted=insertedCount;config.last_checked=checked;config.last_by_type=byType;
+  await env.DB.prepare("UPDATE sources SET config=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(JSON.stringify(config),source.id).run();
+  let autoReview=null,autoReviewError=null;
+  if(insertedCount>0&&!options.skipAutoReview){try{autoReview=await runRuleBasedAutoReview(env)}catch(error){autoReviewError=String(error?.message||error).slice(0,500);console.error("Hacker News post-collection auto-review failed:",error)}}
+  return json({success:true,found,inserted:insertedCount,duplicates,checked,by_type:byType,source_id:source.id,auto_review:autoReview,auto_review_error:autoReviewError},200,{"Cache-Control":"no-store"});
+ }catch(error){
+  console.error("Hacker News collection error:",error);
+  return json({success:false,error:"Unable to collect Hacker News stories",detail:String(error?.message||error).slice(0,500)},502,{"Cache-Control":"no-store"});
+ }
+}
+
+
 export default {
  async scheduled(controller,env,ctx) {
   const task=(async()=>{
@@ -632,7 +708,7 @@ export default {
    } catch(error) {
     console.error("Automation run history is unavailable; continuing scheduled work:",error);
    }
-   const summary={started_at:startedAt,github_collection:null,screening:null,rule_based_auto_review:null,similarity_review:null};
+   const summary={started_at:startedAt,github_collection:null,hackernews_collection:null,screening:null,rule_based_auto_review:null,similarity_review:null};
    const errors=[];
    try {
     const collectionResponse=await collectGitHubIssues(env,{scheduled:true,skipAutoReview:true});
@@ -642,6 +718,15 @@ export default {
    } catch(error) {
     errors.push("github_collection: "+String(error?.message||error).slice(0,500));
     console.error("Scheduled GitHub collection failed:",error);
+   }
+   try {
+    const hackerNewsResponse=await collectHackerNews(env,{scheduled:true,skipAutoReview:true});
+    summary.hackernews_collection=await hackerNewsResponse.json();
+    if(!hackerNewsResponse.ok)errors.push("hackernews_collection: "+String(summary.hackernews_collection?.error||"HTTP "+hackerNewsResponse.status).slice(0,500));
+    console.log("Scheduled Hacker News collection completed:",JSON.stringify(summary.hackernews_collection));
+   } catch(error) {
+    errors.push("hackernews_collection: "+String(error?.message||error).slice(0,500));
+    console.error("Scheduled Hacker News collection failed:",error);
    }
    try {
     summary.screening=await runRuleBasedScreening(env,500);
@@ -940,6 +1025,7 @@ export default {
     }catch(e){console.error("Real item screening failed:",e);return json({success:false,error:"Unable to screen real Raw Items"},500,{"Cache-Control":"no-store"})}
    }
    if(path==="/api/admin/collect-github-issues"&&method==="POST"){ return await collectGitHubIssues(env); }
+   if(path==="/api/admin/collect-hackernews"&&method==="POST"){ return await collectHackerNews(env); }
    if(path==="/api/admin/collect-stackexchange"&&method==="POST"){
     try {
      const sourceName="Stack Overflow - Official API";

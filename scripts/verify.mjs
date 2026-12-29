@@ -22,6 +22,9 @@ if (existsSync("worker.js")) {
     ["Rule-based auto-review pipeline", /runRuleBasedAutoReview\s*\(/],
     ["Similarity review pipeline", /runSimilarityReview\s*\(/],
     ["Health endpoint", /path\s*===\s*["']\/api\/health["']/],
+    ["Hacker News collector", /collectHackerNews\s*\(/],
+    ["Scheduled Hacker News integration", /hackernews_collection/],
+    ["Hacker News admin collection endpoint", /collect-hackernews/],
   ];
   for (const [label, pattern] of checks) {
     if (!pattern.test(worker)) fail("Missing expected capability: " + label);
