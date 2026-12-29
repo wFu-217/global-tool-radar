@@ -102,11 +102,8 @@ jobs:
                   ($s.similarity_review.scanned // 0 | tostring),
                   (if .has_error == 1 then "Yes" else "No" end)
                 ]
-              | @tsv
-            ' "$response" | while IFS= run_id run_status started finished collection auto_review similarity has_error; do
-              row="| $run_id | $run_status | $started | $finished | $collection | $auto_review | $similarity | $has_error |"
-              printf '%s\n' "$row" | tee -a "$GITHUB_STEP_SUMMARY"
-            done
+              | "| " + join(" | ") + " |"
+            ' "$response" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
           echo ""
