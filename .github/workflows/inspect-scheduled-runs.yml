@@ -2,6 +2,12 @@ name: Inspect Scheduled Automation Runs
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/inspect-scheduled-runs.yml"
+      - "worker.js"
+      - "wrangler.jsonc"
   schedule:
     - cron: "5 */6 * * *"
 
