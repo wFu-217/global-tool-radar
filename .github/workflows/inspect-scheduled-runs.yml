@@ -86,8 +86,8 @@ jobs:
 
           echo "## Latest scheduled automation runs" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Run | Status | Started (UTC) | Finished (UTC) | Collection found / inserted | Screening processed | Screening remaining | Review status changed | Auto-review processed | Similarity scanned | Error recorded |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|---:|---|---|---|---:|---:|---:|---|---:|---:|---|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Run | Status | Started (UTC) | Finished (UTC) | GitHub found / inserted | Hacker News found / inserted | Screening processed | Screening remaining | Review status changed | Auto-review processed | Similarity scanned | Error recorded |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---:|---|---|---|---:|---:|---:|---:|---|---:|---:|---|" >> "$GITHUB_STEP_SUMMARY"
 
           count="$(jq '[.result[]?.results[]?] | length' "$response")"
           if [[ "$count" == "0" ]]; then
@@ -103,6 +103,9 @@ jobs:
                   (.finished_at // "—"),
                   (if $s.github_collection then
                     (($s.github_collection.found // 0 | tostring) + " / " + ($s.github_collection.inserted // 0 | tostring))
+                   else "—" end),
+                  (if $s.hackernews_collection then
+                    (($s.hackernews_collection.found // 0 | tostring) + " / " + ($s.hackernews_collection.inserted // 0 | tostring))
                    else "—" end),
                   ($s.screening.processed // "—" | tostring),
                   ($s.screening.remaining // "—" | tostring),
