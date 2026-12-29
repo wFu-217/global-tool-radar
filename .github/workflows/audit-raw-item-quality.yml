@@ -2,6 +2,10 @@ name: Audit Raw Item Data Quality
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/audit-raw-item-quality.yml'
 
 permissions:
   contents: read
@@ -66,11 +70,11 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "### 1. Items by source and human-review status" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          source_rows="$(query_d1 "Source distribution" "SELECT COALESCE(s.name,'Unknown') AS source_name, COALESCE(s.platform,'unknown') AS platform, COUNT(*) AS total, SUM(CASE WHEN r.review_status='unreviewed' THEN 1 ELSE 0 END) AS unreviewed, SUM(CASE WHEN r.review_status='accepted' THEN 1 ELSE 0 END) AS accepted, SUM(CASE WHEN r.review_status='rejected' THEN 1 ELSE 0 END) AS rejected FROM raw_items r LEFT JOIN sources s ON s.id=r.source_id WHERE (NOT json_valid(r.metadata) OR COALESCE(json_extract(r.metadata,'$.test_data'),0)<>1) GROUP BY s.id,s.name,s.platform ORDER BY total DESC;")"
+          source_rows="$(query_d1 "Source distribution" "SELECT COALESCE(s.name,'Unknown') AS source_name, COALESCE(s.platform,'unknown') AS platform, COUNT(*) AS total, SUM(CASE WHEN r.review_status='unreviewed' THEN 1 ELSE 0 END) AS unreviewed, SUM(CASE WHEN r.review_status='accepted' THEN 1 ELSE 0 END) AS accepted, SUM(CASE WHEN r.review_status='rejected' THEN 1 ELSE 0 END) AS rejected, SUM(CASE WHEN r.review_status='duplicate' THEN 1 ELSE 0 END) AS duplicate FROM raw_items r LEFT JOIN sources s ON s.id=r.source_id WHERE (NOT json_valid(r.metadata) OR COALESCE(json_extract(r.metadata,'$.test_data'),0)<>1) GROUP BY s.id,s.name,s.platform ORDER BY total DESC;")"
           if [[ -n "$source_rows" ]]; then
-            echo "| Source | Platform | Total | Unreviewed | Accepted | Rejected |" >> "$GITHUB_STEP_SUMMARY"
-            echo "|---|---|---:|---:|---:|---:|" >> "$GITHUB_STEP_SUMMARY"
-            jq -r '[.source_name,.platform,(.total|tostring),(.unreviewed|tostring),(.accepted|tostring),(.rejected|tostring)] | "| "+join(" | ")+" |"' <<< "$source_rows" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Source | Platform | Total | Unreviewed | Accepted | Rejected | Duplicate |" >> "$GITHUB_STEP_SUMMARY"
+            echo "|---|---|---:|---:|---:|---:|---:|" >> "$GITHUB_STEP_SUMMARY"
+            jq -r '[.source_name,.platform,(.total|tostring),(.unreviewed|tostring),(.accepted|tostring),(.rejected|tostring),(.duplicate|tostring)] | "| "+join(" | ")+" |"' <<< "$source_rows" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "No non-demo raw items found." >> "$GITHUB_STEP_SUMMARY"
           fi
