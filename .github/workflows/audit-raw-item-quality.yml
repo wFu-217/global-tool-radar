@@ -1,0 +1,105 @@
+name: Audit Raw Item Data Quality
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read production raw item quality metrics (SELECT only)
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          : "${CLOUDFLARE_API_TOKEN:?Missing CLOUDFLARE_API_TOKEN}"
+          : "${CLOUDFLARE_ACCOUNT_ID:?Missing CLOUDFLARE_ACCOUNT_ID}"
+
+          databases="$(mktemp)"
+          status="$(curl --silent --show-error --output "$databases" --write-out '%{http_code}' \
+            --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database?per_page=100")"
+          if [[ "$status" != "200" ]] || [[ "$(jq -r '.success // false' "$databases")" != "true" ]]; then
+            echo "::error::Unable to list D1 databases (HTTP $status)."
+            jq -r '.errors[]?.message // empty' "$databases"
+            rm -f "$databases"
+            exit 1
+          fi
+          db_id="$(jq -r '[.result[] | select(.name=="global-tool-radar-db")][0].uuid // empty' "$databases")"
+          rm -f "$databases"
+          if [[ -z "$db_id" ]]; then
+            echo "::error::Production D1 database was not found."
+            exit 1
+          fi
+
+          query_d1() {
+            local label="$1"
+            local sql="$2"
+            local body response_file http_status
+            body="$(jq -n --arg sql "$sql" '{sql:$sql}')"
+            response_file="$(mktemp)"
+            http_status="$(curl --silent --show-error --output "$response_file" --write-out '%{http_code}' \
+              --request POST \
+              --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+              --header "Content-Type: application/json" \
+              --data "$body" \
+              "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database/$db_id/query")"
+            if [[ "$http_status" != "200" ]] || [[ "$(jq -r '.success // false' "$response_file")" != "true" ]]; then
+              echo "::error::$label query failed (HTTP $http_status)."
+              jq -r '.errors[]?.message // empty' "$response_file"
+              rm -f "$response_file"
+              return 1
+            fi
+            jq -c '.result[]?.results[]?' "$response_file"
+            rm -f "$response_file"
+          }
+
+          echo "## Raw Item Data Quality Audit" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Production D1 was queried using SELECT statements only. No application rows were changed." >> "$GITHUB_STEP_SUMMARY"
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### 1. Items by source and human-review status" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          source_rows="$(query_d1 "Source distribution" "SELECT COALESCE(s.name,'Unknown') AS source_name, COALESCE(s.platform,'unknown') AS platform, COUNT(*) AS total, SUM(CASE WHEN r.review_status='unreviewed' THEN 1 ELSE 0 END) AS unreviewed, SUM(CASE WHEN r.review_status='accepted' THEN 1 ELSE 0 END) AS accepted, SUM(CASE WHEN r.review_status='rejected' THEN 1 ELSE 0 END) AS rejected FROM raw_items r LEFT JOIN sources s ON s.id=r.source_id WHERE (NOT json_valid(r.metadata) OR COALESCE(json_extract(r.metadata,'$.test_data'),0)<>1) GROUP BY s.id,s.name,s.platform ORDER BY total DESC;")"
+          if [[ -n "$source_rows" ]]; then
+            echo "| Source | Platform | Total | Unreviewed | Accepted | Rejected |" >> "$GITHUB_STEP_SUMMARY"
+            echo "|---|---|---:|---:|---:|---:|" >> "$GITHUB_STEP_SUMMARY"
+            jq -r '[.source_name,.platform,(.total|tostring),(.unreviewed|tostring),(.accepted|tostring),(.rejected|tostring)] | "| "+join(" | ")+" |"' <<< "$source_rows" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No non-demo raw items found." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### 2. Screening and auto-review recommendation distribution" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          classification_rows="$(query_d1 "Screening distribution" "SELECT COALESCE(json_extract(r.metadata,'$.screening.signal_type'),'not_screened') AS signal_type, COALESCE(json_extract(r.metadata,'$.screening.category'),'uncategorized') AS category, COALESCE(json_extract(r.metadata,'$.auto_review.recommendation'),'not_reviewed') AS recommendation, COUNT(*) AS total FROM raw_items r WHERE (NOT json_valid(r.metadata) OR COALESCE(json_extract(r.metadata,'$.test_data'),0)<>1) GROUP BY signal_type,category,recommendation ORDER BY total DESC LIMIT 40;")"
+          if [[ -n "$classification_rows" ]]; then
+            echo "| Signal | Category | Auto-review recommendation | Count |" >> "$GITHUB_STEP_SUMMARY"
+            echo "|---|---|---|---:|" >> "$GITHUB_STEP_SUMMARY"
+            jq -r '[.signal_type,.category,.recommendation,(.total|tostring)] | "| "+join(" | ")+" |"' <<< "$classification_rows" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No classification metadata found." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### 3. Latest 25 collected items" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          recent_rows="$(query_d1 "Recent raw items" "SELECT r.id, r.title, COALESCE(s.name,'Unknown') AS source_name, r.review_status, COALESCE(json_extract(r.metadata,'$.screening.signal_type'),'not_screened') AS signal_type, COALESCE(json_extract(r.metadata,'$.auto_review.recommendation'),'not_reviewed') AS recommendation, COALESCE(json_extract(r.metadata,'$.similarity_review.status'),'not_checked') AS similarity_status, r.item_url FROM raw_items r LEFT JOIN sources s ON s.id=r.source_id WHERE (NOT json_valid(r.metadata) OR COALESCE(json_extract(r.metadata,'$.test_data'),0)<>1) ORDER BY r.id DESC LIMIT 25;")"
+          if [[ -n "$recent_rows" ]]; then
+            echo "| ID | Title | Source | Review | Signal | Recommendation | Similarity |" >> "$GITHUB_STEP_SUMMARY"
+            echo "|---:|---|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+            jq -r '[((.id|tostring)), ((.title//"")|gsub("[|\n\r]";" ")|.[0:100]), ((.source_name//"")|gsub("[|\n\r]";" ")), (.review_status//""), (.signal_type//""), (.recommendation//""), (.similarity_status//"")] | "| "+join(" | ")+" |"' <<< "$recent_rows" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "The source URL is intentionally omitted from the summary table; item titles are truncated to 100 characters." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No recent non-demo raw items found." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          echo ""
+          echo "Read-only data quality audit completed."
