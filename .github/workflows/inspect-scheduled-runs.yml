@@ -86,8 +86,8 @@ jobs:
 
           echo "## Latest scheduled automation runs" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Run | Status | Started (UTC) | Finished (UTC) | GitHub found / inserted | Hacker News found / inserted | Screening processed | Screening remaining | Review status changed | Auto-review processed | Similarity scanned | Error recorded |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|---:|---|---|---|---:|---:|---:|---:|---|---:|---:|---|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Run | Status | Started (UTC) | Finished (UTC) | GitHub found / inserted | Hacker News found / inserted | Screening processed | Screening remaining | Review status changed | Auto-review processed | Similarity scanned | Quality scored | Cross-platform candidates | Error recorded |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---:|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---|" >> "$GITHUB_STEP_SUMMARY"
 
           count="$(jq '[.result[]?.results[]?] | length' "$response")"
           if [[ "$count" == "0" ]]; then
@@ -112,6 +112,8 @@ jobs:
                   (if $s.screening.review_status_changed == null then "—" elif $s.screening.review_status_changed then "Yes" else "No" end),
                   ($s.rule_based_auto_review.processed // 0 | tostring),
                   ($s.similarity_review.scanned // 0 | tostring),
+                  ($s.demand_quality_review.scored // 0 | tostring),
+                  ($s.demand_quality_review.cross_platform_candidates // 0 | tostring),
                   (if .has_error == 1 then "Yes" else "No" end)
                 ]
               | "| " + join(" | ") + " |"
