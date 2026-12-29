@@ -25,7 +25,7 @@ if (existsSync("worker.js")) {
     ["Hacker News collector", /collectHackerNews\s*\(/],
     ["Scheduled Hacker News integration", /hackernews_collection/],
     ["Hacker News admin collection endpoint", /collect-hackernews/],
-    ["Demand quality scoring", /runDemandQualityReview\\s*\\(/],
+    ["Demand quality scoring", /runDemandQualityReview/],
   ["Cross-source corroboration", /cross_platform_candidates/],
   ["Admin quality scoring endpoint", /demand-quality-review/],
 ];
