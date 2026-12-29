@@ -59,6 +59,7 @@ jobs:
               rm -f "$response_file"
               return 1
             fi
+            jq -c '{result_type:(.result|type),result_count:(.result|length),first_result:(.result[0]|{success,results_type:(.results|type),results_count:(.results|length),meta})}' "$response_file" >&2
             jq -c '.result[]?.results[]?' "$response_file"
             rm -f "$response_file"
           }
