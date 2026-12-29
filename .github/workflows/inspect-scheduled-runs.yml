@@ -113,16 +113,3 @@ jobs:
             | "Run #\(.id): status=\(.status), started=\(.started_at), finished=\(.finished_at // "pending"), has_error=\(.has_error == 1)"
           ' "$response"
           rm -f "$response"
-\t' read -r run_id run_status started finished collection auto_review similarity has_error; do
-              row="| $run_id | $run_status | $started | $finished | $collection | $auto_review | $similarity | $has_error |"
-              printf '%s\\n' "$row" | tee -a "$GITHUB_STEP_SUMMARY"
-            done
-          fi
-
-          echo ""
-          echo "Recent automation run records: $count"
-          jq -r '
-            .result[]?.results[]?
-            | "Run #\(.id): status=\(.status), started=\(.started_at), finished=\(.finished_at // "pending"), has_error=\(.has_error == 1)"
-          ' "$response"
-          rm -f "$response"
