@@ -1,3 +1,4 @@
+// Hacker News production deployment approval marker
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS",
