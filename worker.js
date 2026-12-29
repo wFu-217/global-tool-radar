@@ -676,7 +676,7 @@ async function collectHackerNews(env, options = {}) {
     if(exists){duplicates++;continue;}
     const title=String(item.title).slice(0,1000);
     const storyText=cleanText(item.text||"");
-    const storyUrl=typeof item.url==="string"&&/^https?:\/\//i.test(item.url)?item.url:"https://news.ycombinator.com/item?id="+id;
+    const storyUrl="https://news.ycombinator.com/item?id="+id;
     const content=["Story type: "+type.toUpperCase(),"Score: "+Number(item.score||0),"Comments: "+Number(item.descendants||0),storyText?"Text: "+storyText:""].filter(Boolean).join("\n");
     const metadata={test_data:false,platform:"Hacker News",story_id:id,story_type:type,story_url:"https://news.ycombinator.com/item?id="+id,external_url:item.url||null,author:String(item.by||"Unknown").slice(0,120),score:Number(item.score||0),comment_count:Number(item.descendants||0),published_at:item.time?new Date(Number(item.time)*1000).toISOString():null,api:"Official Hacker News Firebase API",attribution_required:true,attribution_text:"Hacker News story; open the original discussion for author and context.",content_rights_note:"Collected for internal demand discovery. Link to the original Hacker News discussion; do not republish user-submitted text without permission or a clear applicable license."};
     await env.DB.prepare("INSERT INTO raw_items (source_id,external_id,title,content,item_url,author,published_at,collected_at,metadata,processing_status) VALUES (?,?,?,?,?,?,?,?,?,?)").bind(source.id,externalId,title,content,storyUrl,String(item.by||"").slice(0,250),item.time?new Date(Number(item.time)*1000).toISOString():nowIso,nowIso,JSON.stringify(metadata),"pending").run();
