@@ -127,3 +127,46 @@ jobs:
             | "Run #\(.id): status=\(.status), started=\(.started_at), finished=\(.finished_at // "pending"), has_error=\(.has_error == 1)"
           ' "$response"
           rm -f "$response"
+
+          # Read-only diagnostic: distinguish missing clusters from single-platform clusters.
+          cluster_sql=$(cat <<'SQL'
+          SELECT
+            COUNT(*) AS candidate_clusters,
+            COALESCE(SUM(member_count),0) AS clustered_items,
+            COALESCE(SUM(CASE WHEN platform_count >= 2 THEN 1 ELSE 0 END),0) AS cross_platform_clusters,
+            COALESCE(SUM(CASE WHEN platform_count < 2 THEN 1 ELSE 0 END),0) AS single_platform_clusters
+          FROM (
+            SELECT
+              json_extract(r.metadata,'$.problem_cluster.id') AS cluster_id,
+              COUNT(*) AS member_count,
+              COUNT(DISTINCT s.platform) AS platform_count
+            FROM raw_items r
+            LEFT JOIN sources s ON s.id=r.source_id
+            WHERE json_valid(r.metadata)
+              AND json_extract(r.metadata,'$.problem_cluster.status')='candidate'
+              AND COALESCE(json_extract(r.metadata,'$.test_data'),0)<>1
+            GROUP BY json_extract(r.metadata,'$.problem_cluster.id')
+          );
+          SQL
+          )
+          body="$(jq -n --arg sql "$cluster_sql" '{sql:$sql}')"
+          response="$(mktemp)"
+          status="$(curl --silent --show-error --output "$response" --write-out '%{http_code}' \
+            --request POST \
+            --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            --header "Content-Type: application/json" \
+            --data "$body" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database/$db_id/query")"
+          if [[ "$status" != "200" ]] || [[ "$(jq -r '.success // false' "$response")" != "true" ]]; then
+            echo "::error::Unable to read problem-cluster diagnostics (HTTP $status)."
+            jq -r '.errors[]?.message // empty' "$response"
+            rm -f "$response"
+            exit 1
+          fi
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Read-only problem-cluster diagnostics" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Candidate clusters | Clustered items | Cross-platform clusters | Single-platform clusters |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---:|---:|---:|---:|" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.result[]?.results[]? | "| " + (.candidate_clusters|tostring) + " | " + (.clustered_items|tostring) + " | " + (.cross_platform_clusters|tostring) + " | " + (.single_platform_clusters|tostring) + " |"' "$response" | tee -a "$GITHUB_STEP_SUMMARY"
+          rm -f "$response"
