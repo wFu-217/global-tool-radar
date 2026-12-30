@@ -158,12 +158,31 @@ async function main() {
   }
 
   const update = buildD1Update(records);
+  let recordsVerified = 0;
   if (update) {
     await cloudflareD1(accountId, token, databaseId, update.sql, update.params);
+    const placeholders = records.map(() => "?").join(", ");
+    const verificationResults = await cloudflareD1(
+      accountId,
+      token,
+      databaseId,
+      `SELECT COUNT(*) AS verified_count
+         FROM raw_items
+        WHERE id IN (${placeholders})
+          AND json_valid(metadata)
+          AND json_type(metadata, '$.hn_comment_signals') = 'object'
+          AND json_extract(metadata, '$.hn_comment_signals.version') = 'v1'`,
+      records.map(record => record.rawItemId),
+    );
+    const verificationRows = verificationResults.flatMap(result => result.results || []);
+    recordsVerified = Number(verificationRows[0]?.verified_count || 0);
+    if (recordsVerified !== records.length) {
+      throw new Error(`Ask HN comment enrichment verification failed: expected ${records.length}, found ${recordsVerified}.`);
+    }
   }
 
   console.log(
-    `Ask HN comment enrichment: stories=${storiesInspected} comments=${commentsInspected} records_updated=${records.length}`,
+    `Ask HN comment enrichment: stories=${storiesInspected} comments=${commentsInspected} records_updated=${records.length} records_verified=${recordsVerified}`,
   );
 }
 
