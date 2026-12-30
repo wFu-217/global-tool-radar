@@ -18,6 +18,9 @@ jobs:
   inspect:
     runs-on: ubuntu-latest
     steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
       - name: Check production Worker endpoint
         shell: bash
         run: |
