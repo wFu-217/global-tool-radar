@@ -224,7 +224,7 @@ jobs:
               ROW_NUMBER() OVER (PARTITION BY s.platform ORDER BY r.id DESC) AS row_num
             FROM raw_items r
             LEFT JOIN sources s ON s.id=r.source_id
-            WHERE s.platform IN ('github','hackernews')
+            WHERE (LOWER(s.platform) LIKE '%github%' OR LOWER(s.platform) LIKE '%hacker%')
               AND (NOT json_valid(r.metadata) OR COALESCE(json_extract(r.metadata,'$.test_data'),0)<>1)
           )
           SELECT id,platform,source_name,category,signal_type,title
