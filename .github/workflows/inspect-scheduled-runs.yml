@@ -170,3 +170,42 @@ jobs:
           echo "|---:|---:|---:|---:|" >> "$GITHUB_STEP_SUMMARY"
           jq -r '.result[]?.results[]? | "| " + (.candidate_clusters|tostring) + " | " + (.clustered_items|tostring) + " | " + (.cross_platform_clusters|tostring) + " | " + (.single_platform_clusters|tostring) + " |"' "$response" | tee -a "$GITHUB_STEP_SUMMARY"
           rm -f "$response"
+
+          # Read-only detail view for the currently stored candidate clusters.
+          detail_sql=$(cat <<'SQL'
+          SELECT
+            json_extract(r.metadata,'$.problem_cluster.id') AS cluster_id,
+            COUNT(*) AS member_count,
+            GROUP_CONCAT(DISTINCT COALESCE(s.platform,'unknown')) AS platforms,
+            GROUP_CONCAT(r.id || ': ' || COALESCE(s.name,'Unknown source') || ' [' || COALESCE(s.platform,'unknown') || '] ' || REPLACE(SUBSTR(r.title,1,140),'|','/'), ' || ') AS members
+          FROM raw_items r
+          LEFT JOIN sources s ON s.id=r.source_id
+          WHERE json_valid(r.metadata)
+            AND json_extract(r.metadata,'$.problem_cluster.status')='candidate'
+            AND COALESCE(json_extract(r.metadata,'$.test_data'),0)<>1
+          GROUP BY json_extract(r.metadata,'$.problem_cluster.id')
+          ORDER BY cluster_id
+          LIMIT 20;
+          SQL
+          )
+          body="$(jq -n --arg sql "$detail_sql" '{sql:$sql}')"
+          response="$(mktemp)"
+          status="$(curl --silent --show-error --output "$response" --write-out '%{http_code}' \
+            --request POST \
+            --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            --header "Content-Type: application/json" \
+            --data "$body" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database/$db_id/query")"
+          if [[ "$status" != "200" ]] || [[ "$(jq -r '.success // false' "$response")" != "true" ]]; then
+            echo "::error::Unable to read problem-cluster member details (HTTP $status)."
+            jq -r '.errors[]?.message // empty' "$response"
+            rm -f "$response"
+            exit 1
+          fi
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Candidate cluster members (read-only)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Cluster | Members | Platforms | Raw items |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---:|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.result[]?.results[]? | "| " + (.cluster_id|tostring) + " | " + (.member_count|tostring) + " | " + (.platforms|tostring) + " | " + (.members|tostring|gsub("\\|";"/")) + " |"' "$response" | tee -a "$GITHUB_STEP_SUMMARY"
+          rm -f "$response"
