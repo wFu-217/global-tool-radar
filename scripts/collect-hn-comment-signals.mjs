@@ -4,7 +4,7 @@ const MAX_COMMENTS_PER_STORY = 8;
 
 const SIGNALS = {
   pain_problem: /(can't|cannot|unable|struggl|problem|issue|broken|fail|frustrat|annoy|wish|need|looking for|how do you|anyone know)/i,
-  tool_request: /(recommend|alternative|what do you use|any tool|is there a tool|looking for)/i,
+  tool_request: /(recommend|alternative|what do you use|any tool|good tool|is there a tool|looking for)/i,
   workaround: /(workaround|manual|hack|script|temporary fix|takes too long)/i,
 };
 
