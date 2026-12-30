@@ -32,3 +32,6 @@ jobs:
 
       - name: Run project integrity checks
         run: node scripts/verify.mjs
+
+      - name: Test Ask HN comment signal enrichment
+        run: node scripts/test-hn-comment-signals.mjs
