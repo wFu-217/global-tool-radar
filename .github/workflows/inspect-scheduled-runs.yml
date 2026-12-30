@@ -209,3 +209,48 @@ jobs:
           echo "|---|---:|---|---|" >> "$GITHUB_STEP_SUMMARY"
           jq -r '.result[]?.results[]? | "| " + (.cluster_id|tostring) + " | " + (.member_count|tostring) + " | " + (.platforms|tostring) + " | " + (.members|tostring|gsub("\\|";"/")) + " |"' "$response" | tee -a "$GITHUB_STEP_SUMMARY"
           rm -f "$response"
+
+          # Read-only sample of recent real records from both platforms to inspect
+          # collection coverage, category labels, and title wording before tuning matching.
+          sample_sql=$(cat <<'SQL'
+          WITH ranked AS (
+            SELECT
+              r.id,
+              COALESCE(s.platform,'unknown') AS platform,
+              COALESCE(s.name,'Unknown source') AS source_name,
+              COALESCE(json_extract(r.metadata,'$.screening.category'),'') AS category,
+              COALESCE(json_extract(r.metadata,'$.screening.signal_type'),'') AS signal_type,
+              REPLACE(SUBSTR(COALESCE(r.title,''),1,180),'|','/') AS title,
+              ROW_NUMBER() OVER (PARTITION BY s.platform ORDER BY r.id DESC) AS row_num
+            FROM raw_items r
+            LEFT JOIN sources s ON s.id=r.source_id
+            WHERE s.platform IN ('github','hackernews')
+              AND (NOT json_valid(r.metadata) OR COALESCE(json_extract(r.metadata,'$.test_data'),0)<>1)
+          )
+          SELECT id,platform,source_name,category,signal_type,title
+          FROM ranked
+          WHERE row_num<=30
+          ORDER BY platform,id DESC;
+          SQL
+          )
+          body="$(jq -n --arg sql "$sample_sql" '{sql:$sql}')"
+          response="$(mktemp)"
+          status="$(curl --silent --show-error --output "$response" --write-out '%{http_code}' \
+            --request POST \
+            --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            --header "Content-Type: application/json" \
+            --data "$body" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database/$db_id/query")"
+          if [[ "$status" != "200" ]] || [[ "$(jq -r '.success // false' "$response")" != "true" ]]; then
+            echo "::error::Unable to read cross-platform source samples (HTTP $status)."
+            jq -r '.errors[]?.message // empty' "$response"
+            rm -f "$response"
+            exit 1
+          fi
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Recent GitHub and Hacker News source samples (read-only)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Raw item | Platform | Source | Category | Signal | Title |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---:|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.result[]?.results[]? | "| " + (.id|tostring) + " | " + (.platform|tostring) + " | " + (.source_name|tostring) + " | " + (.category|tostring) + " | " + (.signal_type|tostring) + " | " + (.title|tostring|gsub("\\|";"/")) + " |"' "$response" | tee -a "$GITHUB_STEP_SUMMARY"
+          rm -f "$response"
