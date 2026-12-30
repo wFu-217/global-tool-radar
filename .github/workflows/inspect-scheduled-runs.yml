@@ -292,3 +292,83 @@ jobs:
           echo "|---|---|---|---:|---:|" >> "$GITHUB_STEP_SUMMARY"
           jq -r '.result[]?.results[]? | "| " + (.platform|tostring) + " | " + (.signal_type|tostring) + " | " + (.category|tostring) + " | " + (.item_count|tostring) + " | " + (.newest_raw_item_id|tostring) + " |"' "$response" | tee -a "$GITHUB_STEP_SUMMARY"
           rm -f "$response"
+
+      - name: Inspect Hacker News Ask HN comment signals (read-only, no text retained)
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          : "${CLOUDFLARE_API_TOKEN:?Missing CLOUDFLARE_API_TOKEN}"
+          : "${CLOUDFLARE_ACCOUNT_ID:?Missing CLOUDFLARE_ACCOUNT_ID}"
+          databases="$(mktemp)"
+          status="$(curl --silent --show-error --output "$databases" --write-out '%{http_code}' \
+            --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database?per_page=100")"
+          if [[ "$status" != "200" ]] || [[ "$(jq -r '.success // false' "$databases")" != "true" ]]; then
+            echo "::error::Unable to locate production D1 for read-only Ask HN comment inspection."
+            rm -f "$databases"
+            exit 1
+          fi
+          db_id="$(jq -r '[.result[] | select(.name=="global-tool-radar-db")][0].uuid // empty' "$databases")"
+          rm -f "$databases"
+          [[ -n "$db_id" ]] || { echo "::error::Production D1 database not found."; exit 1; }
+
+          sql="SELECT json_extract(r.metadata,'$.story_id') AS story_id FROM raw_items r JOIN sources s ON s.id=r.source_id WHERE LOWER(s.platform) LIKE '%hacker%' AND LOWER(json_extract(r.metadata,'$.story_type'))='ask' AND COALESCE(json_extract(r.metadata,'$.test_data'),0)<>1 AND json_extract(r.metadata,'$.story_id') IS NOT NULL ORDER BY r.id DESC LIMIT 12;"
+          body="$(jq -n --arg sql "$sql" '{sql:$sql}')"
+          response="$(mktemp)"
+          status="$(curl --silent --show-error --output "$response" --write-out '%{http_code}' \
+            --request POST --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            --header "Content-Type: application/json" --data "$body" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database/$db_id/query")"
+          if [[ "$status" != "200" ]] || [[ "$(jq -r '.success // false' "$response")" != "true" ]]; then
+            echo "::error::Unable to read Ask HN story IDs from D1."
+            rm -f "$response"
+            exit 1
+          fi
+          mapfile -t story_ids < <(jq -r '.result[]?.results[]? | .story_id // empty' "$response")
+          rm -f "$response"
+
+          scanned_stories=0
+          scanned_comments=0
+          pain_comments=0
+          request_comments=0
+          workaround_comments=0
+          for story_id in "${story_ids[@]}"; do
+            [[ "$story_id" =~ ^[0-9]+$ ]] || continue
+            story="$(curl --fail --silent --show-error "https://hacker-news.firebaseio.com/v0/item/$story_id.json" || true)"
+            [[ -n "$story" ]] || continue
+            scanned_stories=$((scanned_stories+1))
+            mapfile -t comment_ids < <(printf '%s' "$story" | jq -r '.kids[0:8][]?')
+            for comment_id in "${comment_ids[@]}"; do
+              [[ "$comment_id" =~ ^[0-9]+$ ]] || continue
+              comment="$(curl --fail --silent --show-error "https://hacker-news.firebaseio.com/v0/item/$comment_id.json" || true)"
+              comment_text="$(printf '%s' "$comment" | jq -r 'select(.deleted != true and .dead != true) | .text // ""' 2>/dev/null || true)"
+              [[ -n "$comment_text" ]] || continue
+              scanned_comments=$((scanned_comments+1))
+              if printf '%s' "$comment_text" | grep -Eiq "(can't|cannot|unable|struggl|problem|issue|broken|fail|frustrat|annoy|wish|need|looking for|how do you|anyone know)"; then
+                pain_comments=$((pain_comments+1))
+              fi
+              if printf '%s' "$comment_text" | grep -Eiq "(recommend|alternative|what do you use|any tool|is there a tool|looking for)"; then
+                request_comments=$((request_comments+1))
+              fi
+              if printf '%s' "$comment_text" | grep -Eiq "(workaround|manual|hack|script|temporary fix|takes too long)"; then
+                workaround_comments=$((workaround_comments+1))
+              fi
+            done
+          done
+
+          {
+            echo ""
+            echo "## Ask HN comment signal check (read-only)"
+            echo ""
+            echo "Inspected up to 12 recent Ask HN stories and up to 8 top-level comments per story."
+            echo "Comment text was processed in memory only; no comment text or author data was stored or printed."
+            echo ""
+            echo "| Stories inspected | Comments inspected | Pain/problem phrase hits | Tool/request phrase hits | Workaround phrase hits |"
+            echo "|---:|---:|---:|---:|---:|"
+            echo "| $scanned_stories | $scanned_comments | $pain_comments | $request_comments | $workaround_comments |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Ask HN comment scan: stories=$scanned_stories comments=$scanned_comments pain_hits=$pain_comments request_hits=$request_comments workaround_hits=$workaround_comments"
+
