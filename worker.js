@@ -1510,3 +1510,5 @@ export default {
 // [deploy-hn-worker] approved production deployment for PR #74
 
 // [deploy-demand-watchlist] approved production deployment after D1 migration 0004
+
+// [deploy-demand-watchlist] production release for PR #82 batched persistence and progress tracking
