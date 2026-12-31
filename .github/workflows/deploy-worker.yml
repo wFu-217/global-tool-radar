@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   deploy-worker:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[deploy-hn-worker]') || contains(github.event.head_commit.message, '[deploy-demand-quality]')))
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[deploy-hn-worker]') || contains(github.event.head_commit.message, '[deploy-demand-quality]') || contains(github.event.head_commit.message, '[deploy-demand-watchlist]')))
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
