@@ -19,6 +19,26 @@ assert.deepEqual(neutral, {
   workaround: false,
 });
 
+// Substring false positives must not become demand signals.
+const substringFalsePositives = classifyCommentText(
+  "This is a needless discussion about tissue samples and a manual for beginners.",
+);
+assert.deepEqual(substringFalsePositives, {
+  pain_problem: false,
+  tool_request: false,
+  workaround: true,
+});
+
+// Real inflections and phrases should continue to be recognized.
+const inflections = classifyCommentText(
+  "We need a better tool, keep struggling with failures, and need workarounds.",
+);
+assert.deepEqual(inflections, {
+  pain_problem: true,
+  tool_request: false,
+  workaround: true,
+});
+
 const update = buildD1Update([
   { rawItemId: 101, signals: { version: "v1", pain_problem_comment_hits: 2 } },
   { rawItemId: 102, signals: { version: "v1", pain_problem_comment_hits: 1 } },
