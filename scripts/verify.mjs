@@ -1,4 +1,5 @@
 import { readFileSync, existsSync } from "node:fs";
+import { chooseDemandWatchlistMatch, demandWatchlistSeedId } from "../demand-watchlist.mjs";
 
 let failed = false;
 function fail(message) {
@@ -43,11 +44,7 @@ if (existsSync("index.html")) {
   else pass("Website HTML closing tag is present");
 }
 
-if (failed) {
-  console.error("Project integrity checks failed.");
-  process.exit(1);
-}
-console.log("All project integrity checks passed.");
+
 
 if (existsSync("migrations/0003_add_automation_run_history.sql")) {
   const migration = readFileSync("migrations/0003_add_automation_run_history.sql", "utf8");
@@ -70,7 +67,7 @@ if (existsSync("migrations/0004_demand_watchlist_v1.sql")) {
   const checks = [
     ["stable candidate table", /CREATE TABLE IF NOT EXISTS demand_watchlist_candidates/i],
     ["unique Raw Item evidence", /raw_item_id INTEGER NOT NULL UNIQUE/i],
-    ["evidence-to-candidate relationship", /candidate_id TEXT NOT NULL[\\s\\S]*REFERENCES demand_watchlist_candidates/i],
+    ["evidence-to-candidate relationship", /candidate_id TEXT NOT NULL[\s\S]*REFERENCES demand_watchlist_candidates/i],
     ["ambiguity queue", /CREATE TABLE IF NOT EXISTS demand_watchlist_unresolved/i],
     ["bounded similarity score", /similarity_score REAL CHECK/i],
     ["no automatic migration execution", /NOT applied automatically/i],
@@ -82,3 +79,37 @@ if (existsSync("migrations/0004_demand_watchlist_v1.sql")) {
 } else {
   fail("Demand watchlist migration is missing");
 }
+
+
+if (existsSync("worker.js")) {
+  const worker = readFileSync("worker.js", "utf8");
+  const checks = [
+    ["scheduled demand watchlist accumulation", /runDemandWatchlistAccumulation\(env,500\)/],
+    ["authenticated read-only demand watchlist API", /path===["']\/api\/admin\/demand-watchlist["']&&method===["']GET["']/],
+    ["watchlist excludes demo data", /json_extract\(r\.metadata,'\$\.test_data'\)/],
+    ["watchlist never creates Needs", /needs_created:0/],
+    ["watchlist is integrated into admin UI", /Persistent Demand Watchlist/],
+  ];
+  for (const [label, pattern] of checks) {
+    if (!pattern.test(worker)) fail("Missing demand watchlist safeguard: " + label);
+    else pass("Detected " + label);
+  }
+}
+
+const watchlistMatchTest = chooseDemandWatchlistMatch(
+  "Roundcube fails to parse short BODYSTRUCTURE token lists",
+  "developer_tools",
+  [{id:"raw-1",category:"developer_tools",display_title:"Roundcube fails to parse short BODYSTRUCTURE token lists"}],
+);
+if (watchlistMatchTest.status !== "match" || watchlistMatchTest.best.candidate.id !== "raw-1")
+  fail("Demand watchlist matching helper does not identify a clear same-category match");
+else pass("Demand watchlist matching helper identifies clear matches");
+if (demandWatchlistSeedId(123) !== "raw-123")
+  fail("Demand watchlist seed IDs are not deterministic");
+else pass("Demand watchlist seed IDs are deterministic");
+
+if (failed) {
+  console.error("Project integrity checks failed.");
+  process.exit(1);
+}
+console.log("All project integrity checks passed.");

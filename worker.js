@@ -1,3 +1,4 @@
+import { chooseDemandWatchlistMatch, demandWatchlistSeedId } from "./demand-watchlist.mjs";
 // Hacker News production deployment approval marker
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -248,6 +249,89 @@ async function runDemandQualityReview(env,limit=500){
 function autoReviewTokens(value){return [...new Set(String(value||"").toLowerCase().replace(/https?:\/\/\S+/g," ").match(/[a-z0-9]{3,}/g)||[])].filter(x=>!["the","and","for","with","from","that","this","when","then","does","not","are","was","were","has","have","into","after","before","issue","please","would","could","should"].includes(x))}
 function autoReviewSimilarity(a,b){const A=new Set(autoReviewTokens(a)),B=new Set(autoReviewTokens(b));if(!A.size||!B.size)return 0;let n=0;for(const x of A)if(B.has(x))n++;return n/(A.size+B.size-n)}
 
+
+async function runDemandWatchlistAccumulation(env, limit = 500) {
+ const required = ["demand_watchlist_candidates","demand_watchlist_evidence","demand_watchlist_unresolved"];
+ const tableRows = await env.DB.prepare("SELECT name FROM sqlite_master WHERE type='table'").all();
+ const tableNames = new Set((tableRows.results || []).map(row => row.name));
+ const missing = required.filter(name => !tableNames.has(name));
+ if (missing.length) return {schema_ready:false,skipped:true,missing_tables:missing,scanned:0,attached:0,ambiguous:0,created_candidates:0};
+
+ const rows = await env.DB.prepare(
+  "SELECT r.id,r.title,r.published_at,r.collected_at,r.source_id,r.metadata,s.platform " +
+  "FROM raw_items r LEFT JOIN sources s ON s.id=r.source_id " +
+  "WHERE (NOT json_valid(r.metadata) OR COALESCE(json_extract(r.metadata,'$.test_data'),0)<>1) " +
+  "AND json_valid(r.metadata) " +
+  "AND json_extract(r.metadata,'$.screening.signal_type') IN ('user_problem','feature_request','bug_report') " +
+  "AND NOT EXISTS (SELECT 1 FROM demand_watchlist_evidence e WHERE e.raw_item_id=r.id) " +
+  "AND NOT EXISTS (SELECT 1 FROM demand_watchlist_unresolved u WHERE u.raw_item_id=r.id AND u.resolved_at IS NULL) " +
+  "ORDER BY COALESCE(r.published_at,r.collected_at) DESC,r.id DESC LIMIT ?"
+ ).bind(Math.max(1,Math.min(500,Number(limit)||500))).all();
+
+ const candidatesResult = await env.DB.prepare(
+  "SELECT id,display_title,category,match_status FROM demand_watchlist_candidates ORDER BY updated_at DESC LIMIT 5000"
+ ).all();
+ const candidates = (candidatesResult.results || []).map(row => ({...row}));
+ let scanned = 0, attached = 0, ambiguous = 0, createdCandidates = 0, alreadyAssigned = 0;
+ for (const row of rows.results || []) {
+  let metadata = {};
+  try { metadata = row.metadata ? JSON.parse(row.metadata) : {}; } catch {}
+  if (metadata.test_data === true || metadata.test_data === 1) continue;
+  const signalType = String(metadata.screening?.signal_type || "");
+  if (!["user_problem","feature_request","bug_report"].includes(signalType)) continue;
+  scanned++;
+  const existing = await env.DB.prepare("SELECT candidate_id FROM demand_watchlist_evidence WHERE raw_item_id=?").bind(row.id).first();
+  if (existing) { alreadyAssigned++; continue; }
+
+  const category = String(metadata.screening?.category || "other").slice(0,80) || "other";
+  const match = chooseDemandWatchlistMatch(row.title, category, candidates);
+  const evidenceAt = String(row.published_at || row.collected_at || new Date().toISOString());
+  const platform = String(row.platform || "Unknown").slice(0,100);
+  if (match.status === "ambiguous") {
+   const possibleIds = match.matches.map(item => String(item.candidate.id));
+   await env.DB.prepare(
+    "INSERT INTO demand_watchlist_unresolved (raw_item_id,possible_candidate_ids_json,match_basis) VALUES (?,?,?) " +
+    "ON CONFLICT(raw_item_id) DO UPDATE SET possible_candidate_ids_json=excluded.possible_candidate_ids_json,match_basis=excluded.match_basis " +
+    "WHERE demand_watchlist_unresolved.resolved_at IS NULL"
+   ).bind(row.id,JSON.stringify(possibleIds),"title_similarity_ambiguous").run();
+   ambiguous++;
+   continue;
+  }
+
+  let candidateId, matchBasis, similarityScore = null;
+  if (match.status === "match") {
+   candidateId = String(match.best.candidate.id);
+   matchBasis = "title_similarity_jaccard";
+   similarityScore = match.best.score;
+  } else {
+   candidateId = demandWatchlistSeedId(row.id);
+   matchBasis = "seed_raw_item";
+   const displayTitle = String(row.title || ("Raw Item #" + row.id)).trim().slice(0,500) || ("Raw Item #" + row.id);
+   await env.DB.prepare(
+    "INSERT INTO demand_watchlist_candidates (id,display_title,category,match_status,first_seen_at,last_seen_at) VALUES (?,?,?,'candidate',?,?) " +
+    "ON CONFLICT(id) DO NOTHING"
+   ).bind(candidateId,displayTitle,category,evidenceAt,evidenceAt).run();
+   if (!candidates.some(candidate => candidate.id === candidateId)) {
+    candidates.push({id:candidateId,display_title:displayTitle,category,match_status:"candidate"});
+    createdCandidates++;
+   }
+  }
+
+  await env.DB.prepare(
+   "INSERT OR IGNORE INTO demand_watchlist_evidence (candidate_id,raw_item_id,source_id,platform,signal_type,evidence_at,match_basis,similarity_score) VALUES (?,?,?,?,?,?,?,?)"
+  ).bind(candidateId,row.id,row.source_id ?? null,platform,signalType,evidenceAt,matchBasis,similarityScore).run();
+  const linked = await env.DB.prepare("SELECT 1 AS linked FROM demand_watchlist_evidence WHERE raw_item_id=? AND candidate_id=?").bind(row.id,candidateId).first();
+  if (linked) {
+   await env.DB.prepare("UPDATE demand_watchlist_candidates SET last_seen_at=CASE WHEN last_seen_at<? THEN ? ELSE last_seen_at END,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(evidenceAt,evidenceAt,candidateId).run();
+   await env.DB.prepare("UPDATE demand_watchlist_unresolved SET resolved_at=? WHERE raw_item_id=? AND resolved_at IS NULL").bind(new Date().toISOString(),row.id).run();
+   attached++;
+  } else {
+   alreadyAssigned++;
+  }
+ }
+ return {schema_ready:true,scanned,attached,ambiguous,created_candidates:createdCandidates,already_assigned:alreadyAssigned,review_status_changed:false,needs_created:0,published:0,method:"conservative_title_similarity_v1"};
+}
+
 async function ensureProblemClusterNeedTable(env){await env.DB.prepare("CREATE TABLE IF NOT EXISTS problem_cluster_needs (cluster_id TEXT PRIMARY KEY, need_id INTEGER NOT NULL UNIQUE, member_ids TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").run()}
 
 async function runSimilarityReview(env,limit=200){
@@ -378,6 +462,13 @@ header{display:flex;justify-content:space-between;align-items:center;gap:12px;fl
 <div><label>Active</label><select name="is_active"><option value="1">Enabled</option><option value="0">Disabled</option></select></div>
 <p id="sourceFormMsg" class="msg"></p><button type="submit">Save Source</button><button type="button" id="cancelSource" class="secondary">Cancel</button></form></section>
 </section>
+
+<section class="card panel"><header><h2>Persistent Demand Watchlist</h2><button id="refreshDemandWatchlist" class="secondary">Refresh watchlist</button></header>
+<p class="muted">Longitudinal candidate problems assembled from real screened Raw Items. Similarity matches are conservative and ambiguous matches stay separate for review. This is not validated demand and does not change Human Review, create Needs, or publish anything.</p>
+<div class="row"><div><label>Watchlist category</label><select id="watchlistCategoryFilter"><option value="">All categories</option><option value="email_communication">Email communication</option><option value="document_tools">Document tools</option><option value="task_management">Task management</option><option value="automation_ai">Automation & AI</option><option value="collaboration">Collaboration</option><option value="developer_tools">Developer tools</option><option value="other">Other</option></select></div><div><label>Candidate status</label><select id="watchlistStatusFilter"><option value="">All statuses</option><option value="candidate">Candidate</option><option value="needs_review">Needs review</option><option value="ambiguous">Ambiguous</option></select></div></div>
+<p id="watchlistSummary" class="msg">Loading demand watchlist...</p><div class="tablewrap"><table><thead><tr><th>Candidate problem</th><th>Category / status</th><th>Evidence</th><th>Platforms</th><th>Latest evidence</th><th>Recent source items</th></tr></thead><tbody id="watchlistBody"><tr><td colspan="6">Loading...</td></tr></tbody></table></div>
+<h3>Unresolved similarity matches</h3><p id="watchlistUnresolvedSummary" class="msg">Loading unresolved matches...</p><div class="tablewrap"><table><thead><tr><th>Raw Item</th><th>Possible candidates</th><th>Reason</th><th>Detected</th></tr></thead><tbody id="watchlistUnresolvedBody"><tr><td colspan="4">Loading...</td></tr></tbody></table></div></section>
+
 <section class="card panel"><header><h2>Raw Items Management</h2><div><button id="screenRawItems" class="secondary">Screen Unscreened Real Items</button><button id="autoReviewRawItems" class="secondary">Run Rule-based Auto Review (max 10)</button><button id="similarityReview" class="secondary">Find Similar / Duplicate Items (max 200)</button><button id="demandQualityReview" class="secondary">Score Demand Quality & Cross-source Signals</button><label style="display:inline-block;margin:0 6px">Test one Raw Item ID <input id="autoReviewSingleId" type="number" min="1" step="1" value="78" style="width:90px;margin:0 4px;padding:9px"></label><button id="autoReviewSingle" class="secondary">Test Single Item</button><button id="refreshRawItems" class="secondary">Refresh</button></div></header>
 <p class="muted">Original source fields are preserved. Screening and rule-based auto-review are advisory metadata only; neither changes Human Review status or review notes.</p>
 <div class="card panel" style="margin:14px 0"><header><h3>Problem Clusters Overview</h3><button id="refreshProblemClusters" class="secondary">Refresh clusters</button></header><p class="muted">Candidate groups are based on title-token similarity. They are not confirmed duplicates and do not merge, delete, or change review decisions.</p><div style="max-width:320px;margin:10px 0"><label for="problemClusterConfirmationFilter">Confirmation result</label><select id="problemClusterConfirmationFilter"><option value="">All candidate clusters</option><option value="same_problem">Confirmed: same problem</option><option value="not_same_problem">Confirmed: different problems</option><option value="unconfirmed">Not confirmed</option></select></div><p id="problemClusterSummary" class="msg">Loading candidate clusters...</p><div class="tablewrap"><table><thead><tr><th>Candidate cluster</th><th>Members / original sources</th><th>Demand signals</th><th>Human review</th><th>Confirmation</th></tr></thead><tbody id="problemClustersBody"><tr><td colspan="5">Loading...</td></tr></tbody></table></div></div>
@@ -441,10 +532,11 @@ async function checkSession(){try{const s=await api("/api/admin/session");if(s.a
 $("loginForm").addEventListener("submit",async e=>{e.preventDefault();$("loginBtn").disabled=true;$("loginMsg").textContent="Signing in...";try{const f=new FormData(e.target);await api("/api/admin/login",{method:"POST",body:JSON.stringify({username:f.get("username"),password:f.get("password")})});e.target.reset();showApp()}catch(err){$("loginMsg").textContent=err.message}finally{$("loginBtn").disabled=false}});
 $("logout").onclick=async()=>{try{await api("/api/admin/logout",{method:"POST"})}finally{showLogin()}};
 $("statusFilter").onchange=loadNeeds;$("search").oninput=()=>{clearTimeout(window.searchDelay);window.searchDelay=setTimeout(loadNeeds,250)};
+$("watchlistCategoryFilter").onchange=loadDemandWatchlist;$("watchlistStatusFilter").onchange=loadDemandWatchlist;$("refreshDemandWatchlist").onclick=loadDemandWatchlist;
 $("rawKindFilter").onchange=loadRawItems;$("rawStatusFilter").onchange=loadRawItems;$("rawReviewFilter").onchange=loadRawItems;$("rawSourceFilter").onchange=loadRawItems;$("rawCategoryFilter").onchange=loadRawItems;$("rawSignalFilter").onchange=loadRawItems;$("rawConfidenceFilter").onchange=loadRawItems;$("rawScreeningFilter").onchange=loadRawItems;$("rawSimilarityFilter").onchange=loadRawItems;$("rawSearch").oninput=()=>{clearTimeout(window.rawSearchDelay);window.rawSearchDelay=setTimeout(loadRawItems,250)};$("refreshRawItems").onclick=loadRawItems;$("refreshProblemClusters").onclick=loadProblemClusters;$("problemClusterConfirmationFilter").onchange=loadProblemClusters;$("problemClustersBody").addEventListener("click",async e=>{const b=e.target.closest("button[data-cluster-confirm]");if(!b)return;const decision=b.dataset.clusterConfirm,clusterId=b.dataset.clusterId;if(!clusterId||!["same_problem","not_same_problem"].includes(decision))return;const label=decision==="same_problem"?"same problem":"different problems";if(!window.confirm("Record this cluster as "+label+"? This will not merge or delete any Raw Items."))return;b.disabled=true;try{const result=await api("/api/admin/problem-clusters/"+encodeURIComponent(clusterId)+"/confirmation",{method:"POST",body:JSON.stringify({decision})});await loadProblemClusters();$("problemClusterSummary").textContent="Saved manual decision for "+result.member_count+" member(s): "+(decision==="same_problem"?"same problem.":"different problems.")}catch(err){$("problemClusterSummary").textContent=err.message}finally{b.disabled=false}});$("problemClustersBody").addEventListener("click",async e=>{const b=e.target.closest("button[data-cluster-save]");if(!b)return;const row=b.closest("tr"),clusterId=b.dataset.clusterSave,problem_summary=row.querySelector("[data-cluster-summary]")?.value||"",core_need=row.querySelector("[data-cluster-need]")?.value||"",category=row.querySelector("[data-cluster-category]")?.value||"other";b.disabled=true;try{const result=await api("/api/admin/problem-clusters/"+encodeURIComponent(clusterId)+"/curation",{method:"POST",body:JSON.stringify({problem_summary,core_need,category})});await loadProblemClusters();$("problemClusterSummary").textContent="Saved cluster details for "+result.member_count+" member(s)."}catch(err){$("problemClusterSummary").textContent=err.message}finally{b.disabled=false}});$("problemClustersBody").addEventListener("click",async e=>{const b=e.target.closest("button[data-cluster-create-need]");if(!b)return;const clusterId=b.dataset.clusterCreateNeed;if(!clusterId||!window.confirm("Create a Need draft from this confirmed problem cluster? Raw Items will remain unchanged."))return;b.disabled=true;try{const r=await api("/api/admin/problem-clusters/"+encodeURIComponent(clusterId)+"/need",{method:"POST",body:JSON.stringify({})});$("problemClusterSummary").textContent="Need draft created: #"+r.need_id+" (status: new). Raw Items were not changed.";await loadProblemClusters();await loadNeeds()}catch(err){$("problemClusterSummary").textContent=err.message}finally{b.disabled=false}});$("screenRawItems").onclick=screenRawItems;$("demandQualityReview").onclick=async()=>{const b=$("demandQualityReview");b.disabled=true;$("rawListMsg").textContent="Scoring up to 500 recent real items and checking candidate cross-platform evidence...";try{const result=await api("/api/admin/demand-quality-review",{method:"POST",body:JSON.stringify({limit:500})});await loadRawItems();$("rawListMsg").textContent="Demand quality review complete. Scored: "+result.scored+"; high-priority (70+): "+result.high_quality+"; average score: "+result.average_score+"; candidate cross-platform items: "+result.cross_platform_candidates+". Scores are advisory; no Human Review fields changed."}catch(e){$("rawListMsg").textContent=e.message}finally{b.disabled=false}};$("similarityReview").onclick=async()=>{const b=$("similarityReview");b.disabled=true;$("rawListMsg").textContent="Comparing titles across up to 200 recent real Raw Items...";try{const result=await api("/api/admin/similarity-review",{method:"POST",body:JSON.stringify({limit:200})});await loadRawItems();await loadProblemClusters();$("rawListMsg").textContent="Similarity scan complete. Scanned: "+result.scanned+"; items with possible duplicates: "+result.potential_duplicate_items+"; matched pairs: "+result.matched_pairs+". Similarity is advisory only; no Human Review fields changed and no records were deleted."}catch(e){$("rawListMsg").textContent=e.message}finally{b.disabled=false}};$("autoReviewRawItems").onclick=async()=>{const b=$("autoReviewRawItems");b.disabled=true;$("rawListMsg").textContent="Checking up to 10 unreviewed real items against the public GitHub API...";try{const result=await api("/api/admin/auto-review-raw-items",{method:"POST",body:JSON.stringify({})});await loadRawItems();$("rawListMsg").textContent="Auto-review finished. Selected: "+result.selected+"; checked: "+result.processed+"; retry: "+result.retry+"; unsupported: "+result.unsupported+"; eligible items still waiting: "+(result.eligible_remaining??"not reported")+". Human Review fields were not changed."}catch(e){$("rawListMsg").textContent=e.message}finally{b.disabled=false}};$("autoReviewSingle").onclick=async()=>{const b=$("autoReviewSingle"),id=Number($("autoReviewSingleId").value);if(!Number.isSafeInteger(id)||id<1){$("rawListMsg").textContent="Enter a valid positive Raw Item ID.";return}b.disabled=true;$("rawListMsg").textContent="Testing only Raw Item #"+id+" against the GitHub API...";try{const result=await api("/api/admin/auto-review-single-item",{method:"POST",body:JSON.stringify({id})});await loadRawItems();$("rawListMsg").textContent=result.selected?"Single-item test finished for #"+id+". Checked: "+result.processed+"; retry: "+result.retry+"; unsupported: "+result.unsupported+". Human Review fields were not changed.":"Raw Item #"+id+" was not eligible (it may not exist, may be demo data, or may already have a Human Review decision)."}catch(e){$("rawListMsg").textContent=e.message}finally{b.disabled=false}};$("closeRawDetail").onclick=()=> $("rawDetail").classList.add("hidden");
 $("newNeed").onclick=()=>openEditor();$("cancelEdit").onclick=()=> $("editor").classList.add("hidden");$("opportunityStatusFilter").onchange=loadOpportunities;$("opportunitySearch").oninput=()=>{clearTimeout(window.opportunitySearchDelay);window.opportunitySearchDelay=setTimeout(loadOpportunities,250)};$("refreshOpportunities").onclick=loadOpportunities;$("cancelOpportunity").onclick=()=> $("opportunityEditor").classList.add("hidden");
 function esc(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
-async function loadAll(){await loadOverview();await loadSources();await loadRawItems();await loadProblemClusters();await loadNeeds();await loadFeedback();await loadOpportunities()}
+async function loadAll(){await loadOverview();await loadSources();await loadRawItems();await loadProblemClusters();await loadDemandWatchlist();await loadNeeds();await loadFeedback();await loadOpportunities()}
 $("collectStackOverflow").addEventListener("click", async () => {
   const button = $("collectStackOverflow");
   button.disabled = true;
@@ -495,6 +587,25 @@ function renderSimilarityCandidates(x){let candidates=[];try{candidates=JSON.par
 function renderProblemClusterOverview(c){const members=(c.members||[]).map(m=>'<div style="margin:0 0 7px"><strong>#'+Number(m.id)+'</strong> · '+esc(m.title)+(m.item_url?' · <a href="'+esc(m.item_url)+'" target="_blank" rel="noopener noreferrer">Original</a>':"")+'<br><span class="muted">'+esc(m.source_name)+'</span></div>').join("");const signals=[...new Set((c.members||[]).map(m=>m.category+" / "+m.signal_type))].map(esc).join("<br>");const reviews=(c.members||[]).map(m=>"#"+m.id+": "+m.review_status).map(esc).join("<br>");const confirmation=c.confirmation;const decisionLabel=confirmation?.decision==="same_problem"?"Confirmed: same problem":confirmation?.decision==="not_same_problem"?"Confirmed: different problems":"Not confirmed";const confirmedAt=confirmation?.confirmed_at?'<br><span class="muted">'+esc(confirmation.confirmed_at)+' · authenticated admin</span>':"";const cur=c.curation||{},categories=[["other","Other / unclassified"],["email_communication","Email & communication"],["document_tools","Document tools"],["task_management","Task management"],["automation_ai","Automation & AI"],["collaboration","Collaboration"],["developer_tools","Developer tools"]];const categoryOptions=categories.map(([v,l])=>'<option value="'+v+'"'+(cur.category===v?' selected':'')+'>'+l+'</option>').join("");const needAction=c.need?.need_id?'<p class="muted">Need draft created: #'+Number(c.need.need_id)+'</p>':(confirmation?.decision==="same_problem"&&cur.problem_summary&&cur.core_need&&cur.category&&cur.category!=="other"?'<button class="secondary" data-cluster-create-need="'+esc(c.id)+'">Create Need draft</button>':'<p class="muted">Confirm same problem and save the problem description, core need, and category to enable Need creation.</p>');return '<tr><td><strong>'+esc(c.id)+'</strong><br><span class="muted">'+esc(c.status)+'</span><br><span class="muted">'+(c.members||[]).length+' member(s)</span></td><td>'+members+'</td><td>'+signals+'</td><td>'+reviews+'</td><td><strong>'+decisionLabel+'</strong>'+confirmedAt+'<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap"><button class="secondary" data-cluster-confirm="same_problem" data-cluster-id="'+esc(c.id)+'">Same problem</button><button class="secondary" data-cluster-confirm="not_same_problem" data-cluster-id="'+esc(c.id)+'">Different problems</button></div><div style="margin-top:12px;padding-top:10px;border-top:1px solid #ddd"><strong>Cluster details & manual classification</strong><label>Unified problem description</label><textarea data-cluster-summary rows="3" maxlength="2000" placeholder="What recurring problem do these items describe?">'+esc(cur.problem_summary||'')+'</textarea><label>Core user need</label><textarea data-cluster-need rows="3" maxlength="2000" placeholder="What outcome or capability do users need?">'+esc(cur.core_need||'')+'</textarea><label>Demand category</label><select data-cluster-category>'+categoryOptions+'</select><button class="secondary" data-cluster-save="'+esc(c.id)+'" style="margin-top:8px">Save cluster details</button>'+(cur.updated_at?'<div class="muted">Last updated: '+esc(cur.updated_at)+' · authenticated admin</div>':'')+needAction+'</div><span class="muted">Manual classification only; Raw Items are not merged or deleted.</span></td></tr>'}
 async function loadProblemClusters(){try{const d=await api("/api/admin/problem-clusters"),all=d.clusters||[],filter=$("problemClusterConfirmationFilter")?.value||"",clusters=all.filter(c=>{const decision=c.confirmation?.decision||"";return !filter||(filter==="unconfirmed"?!decision:decision===filter)}),members=clusters.reduce((n,c)=>n+(c.members||[]).length,0);$("problemClusterSummary").textContent="Showing "+clusters.length+" of "+all.length+" candidate cluster(s) · "+members+" member item(s)";$("problemClustersBody").innerHTML=clusters.map(renderProblemClusterOverview).join("")||'<tr><td colspan="5">No candidate clusters match this confirmation filter.</td></tr>'}catch(e){$("problemClusterSummary").textContent=e.message;$("problemClustersBody").innerHTML='<tr><td colspan="5">Unable to load candidate clusters.</td></tr>'}}
 function renderProblemCluster(x){let c=null;try{c=JSON.parse(x.problem_cluster||"null")}catch{}return c&&Array.isArray(c.member_ids)?'<strong>Candidate</strong><br><span class="muted">'+esc(c.id)+'</span><br>Members: '+c.member_ids.map(id=>" #"+Number(id)).join(", ")+'<br><span class="muted">Not confirmed as duplicates</span>':'<span class="muted">—</span>'}
+
+async function loadDemandWatchlist(){
+ try{
+  const p=new URLSearchParams();
+  if($("watchlistCategoryFilter").value)p.set("category",$("watchlistCategoryFilter").value);
+  if($("watchlistStatusFilter").value)p.set("status",$("watchlistStatusFilter").value);
+  const d=await api("/api/admin/demand-watchlist?"+p.toString());
+  $("watchlistSummary").textContent="Showing "+d.data.length+" candidate(s) · "+d.total+" total · "+d.unresolved_count+" unresolved match(es). Accumulation is idempotent; each Raw Item contributes at most once.";
+  $("watchlistBody").innerHTML=d.data.map(c=>'<tr><td><strong>'+esc(c.display_title)+'</strong><br><span class="muted">'+esc(c.id)+'</span></td><td>'+esc(c.category)+'<br>'+esc(c.match_status)+'</td><td>'+Number(c.evidence_count||0)+'</td><td>'+Number(c.platform_count||0)+'</td><td>'+esc(c.last_evidence_at||c.last_seen_at||"—")+'</td><td>'+((c.evidence||[]).map(e=>'#'+Number(e.raw_item_id)+' · '+esc(e.platform)+' · '+esc(e.signal_type)).join('<br>')||'—')+'</td></tr>').join("")||'<tr><td colspan="6">No candidates match these filters.</td></tr>';
+  $("watchlistUnresolvedSummary").textContent="Unresolved items are kept separate until there is a clear match; they are not counted as evidence for any candidate.";
+  $("watchlistUnresolvedBody").innerHTML=(d.unresolved||[]).map(x=>'<tr><td>#'+Number(x.raw_item_id)+' · '+esc(x.title||"")+'</td><td>'+esc(x.possible_candidate_ids_json||"")+'</td><td>'+esc(x.match_basis)+'</td><td>'+esc(x.created_at)+'</td></tr>').join("")||'<tr><td colspan="4">No unresolved matches.</td></tr>';
+ }catch(e){
+  $("watchlistSummary").textContent=e.message;
+  $("watchlistBody").innerHTML='<tr><td colspan="6">Unable to load demand watchlist. The production schema may not have been approved/applied yet.</td></tr>';
+  $("watchlistUnresolvedSummary").textContent="Unavailable until the watchlist schema is ready.";
+  $("watchlistUnresolvedBody").innerHTML='<tr><td colspan="4">Unavailable.</td></tr>';
+ }
+}
+
 async function loadRawItems(){try{$("rawListMsg").textContent="Loading...";const p=new URLSearchParams();if($("rawKindFilter").value)p.set("kind",$("rawKindFilter").value);if($("rawStatusFilter").value)p.set("status",$("rawStatusFilter").value);if($("rawReviewFilter").value)p.set("review_status",$("rawReviewFilter").value);if($("rawSourceFilter").value)p.set("source_id",$("rawSourceFilter").value);if($("rawCategoryFilter").value)p.set("category",$("rawCategoryFilter").value);if($("rawSignalFilter").value)p.set("signal_type",$("rawSignalFilter").value);if($("rawConfidenceFilter").value)p.set("confidence_min",$("rawConfidenceFilter").value);if($("rawScreeningFilter").value)p.set("screening_status",$("rawScreeningFilter").value);if($("rawSimilarityFilter").value)p.set("similarity_status",$("rawSimilarityFilter").value);if($("rawClusterFilter").value)p.set("cluster_status",$("rawClusterFilter").value);if($("rawSearch").value)p.set("q",$("rawSearch").value);const d=await api("/api/admin/raw-items?"+p);$("rawItemsBody").innerHTML=d.data.map(x=>'<tr><td>'+x.id+'</td><td><strong>'+esc(x.title)+'</strong><br><span class="muted">'+esc(x.author||"")+'</span></td><td>'+esc(x.source_name||"Unknown")+'<br><span class="muted">'+esc(x.platform||"")+'</span></td><td>'+(x.is_demo?'DEMO':'Real')+'</td><td>'+esc(x.processing_status||"")+'</td><td>'+(x.is_demo?'—':esc(x.review_status||"unreviewed"))+'</td><td>'+(x.screening_category?esc(x.screening_category)+" · "+Math.round(Number(x.screening_confidence||0)*100)+"%":(x.is_demo?'—':'Not screened'))+'</td><td>'+esc(x.screening_signal_type||"—")+"</td><td>"+(x.demand_quality_score===null||x.demand_quality_score===undefined?"—":Number(x.demand_quality_score)+"/100")+"</td><td>"+(Number(x.cross_platform_count||0)>=2?"Candidate · "+Number(x.cross_platform_count)+" platforms":"—")+"</td><td>"+renderSimilarityCandidates(x)+'</td><td>'+renderProblemCluster(x)+'</td><td>'+esc(x.collected_at||"")+'</td><td><button data-raw-detail="'+x.id+'">View</button></td></tr>').join("")||'<tr><td colspan="14">No raw items found.</td></tr>';$("rawListMsg").textContent="Showing "+d.data.length+" record(s) (latest 200).";if(d.sources){const selected=$("rawSourceFilter").value;$("rawSourceFilter").innerHTML='<option value="">All sources</option>'+d.sources.map(x=>'<option value="'+x.id+'">'+esc(x.name)+'</option>').join("");$("rawSourceFilter").value=selected}}catch(e){$("rawListMsg").textContent=e.message}}
 $("rawItemsBody").addEventListener("click",async e=>{const b=e.target.closest("button[data-raw-detail]");if(!b)return;try{const d=await api("/api/admin/raw-items/"+b.dataset.rawDetail);const x=d.data;const review=x.is_demo?'<p class="muted">DEMO test data — real-data review actions are disabled.</p>':'<section class="card panel"><h4>Human Review</h4><label>Review status</label><select id="detailReviewStatus"><option value="unreviewed"'+((x.review_status||"unreviewed")==="unreviewed"?' selected':'')+'>unreviewed</option><option value="accepted"'+(x.review_status==="accepted"?' selected':'')+'>accepted</option><option value="rejected"'+(x.review_status==="rejected"?' selected':'')+'>rejected</option><option value="duplicate"'+(x.review_status==="duplicate"?' selected':'')+'>duplicate</option></select><label>Review note / reason</label><textarea id="detailReviewNote" rows="3" maxlength="3000"></textarea><button id="saveRawReview">Save Review</button>'+(x.linked_need_id?'<p>Need draft already exists: #'+x.linked_need_id+'</p>':(x.review_status==='accepted'?'<button id="createNeedDraft">Create Need Draft</button>':''))+'<p id="reviewActionMsg" class="msg"></p></section>';$("rawDetailBody").innerHTML='<p><strong>ID:</strong> '+x.id+'</p><p><strong>Title:</strong> '+esc(x.title)+'</p><p><strong>Source:</strong> '+esc(x.source_name||"Unknown")+' ('+esc(x.platform||"") +')</p><p><strong>Type:</strong> '+(x.is_demo?'DEMO test data':'Real data')+'</p><p><strong>Processing:</strong> '+esc(x.processing_status||"")+'</p><p><strong>Review status:</strong> '+(x.is_demo?"—":esc(x.review_status||"unreviewed"))+'</p><p><strong>Reviewed at:</strong> '+(x.reviewed_at?esc(x.reviewed_at):"—")+'</p><p><strong>Author:</strong> '+esc(x.author||"")+'</p><p><strong>Published:</strong> '+esc(x.published_at||"")+'</p><p><strong>Collected:</strong> '+esc(x.collected_at||"")+'</p><p><strong>Original URL:</strong> '+(x.item_url?'<a href="'+esc(x.item_url)+'" target="_blank" rel="noopener noreferrer">Open original</a>':'—')+'</p>'+review+'<p><strong>Content:</strong></p><pre style="white-space:pre-wrap;overflow-wrap:anywhere">'+esc(x.content||"")+'</pre><p><strong>Metadata:</strong></p><pre style="white-space:pre-wrap;overflow-wrap:anywhere">'+esc(JSON.stringify(x.metadata||{},null,2))+'</pre>';const ar=x.metadata&&x.metadata.auto_review?x.metadata.auto_review:null;const arBox=document.createElement("section");arBox.className="card panel";arBox.innerHTML="<h4>Rule-based Auto Review (advisory only)</h4>"+(ar?"<p><strong>Status:</strong> "+esc(ar.status)+" · <strong>Suggestion:</strong> "+esc(ar.recommendation||"—")+" · <strong>Rule score:</strong> "+Math.round(Number(ar.confidence||0)*100)+"%</p><p>"+esc((ar.reasons||[]).join(" · "))+"</p><pre style=\\"white-space:pre-wrap;overflow-wrap:anywhere\\">"+esc(ar.review_note||ar.error||"")+"</pre>":"<p class=\\"muted\\">Not reviewed automatically yet.</p>")+"<p class=\\"muted\\">This suggestion never changes Human Review status or saved review notes.</p>";$("rawDetailBody").appendChild(arBox);const dq=x.metadata&&x.metadata.demand_quality?x.metadata.demand_quality:null;const dqBox=document.createElement("section");dqBox.className="card panel";dqBox.innerHTML="<h4>Demand Quality & Cross-platform Evidence (advisory only)</h4>"+(dq?"<p><strong>Score:</strong> "+Number(dq.score)+"/100 · <strong>Signal:</strong> "+esc(dq.signal_type)+"</p><p><strong>Cross-platform:</strong> "+esc(dq.cross_source?.status||"not assessed")+" · "+Number(dq.cross_source?.platform_count||0)+" platform(s): "+esc((dq.cross_source?.platforms||[]).join(", ")||"—")+"</p><p><strong>Components:</strong> "+esc(JSON.stringify(dq.components||{}))+"</p><p class=\"muted\">"+esc(dq.interpretation||"")+"</p>":"<p class=\"muted\">Not scored yet. Run the Demand Quality review from Raw Items Management.</p>");$("rawDetailBody").appendChild(dqBox);const hn=x.metadata&&x.metadata.hn_comment_signals?x.metadata.hn_comment_signals:null;const hnBox=document.createElement("section");hnBox.className="card panel";hnBox.innerHTML="<h4>Hacker News Ask HN Comment Signals (research only)</h4>"+(hn?"<p><strong>Comments sampled:</strong> "+Number(hn.comments_sampled||0)+" · <strong>Sampled:</strong> "+esc(hn.sampled_at||"—")+"</p><p><strong>Pain / problem hits:</strong> "+Number(hn.pain_problem_comment_hits||0)+" · <strong>Tool request hits:</strong> "+Number(hn.tool_request_comment_hits||0)+" · <strong>Workaround hits:</strong> "+Number(hn.workaround_comment_hits||0)+"</p><p class=\"muted\">"+esc(hn.interpretation||"Keyword-derived research signals only; not validated demand.")+"</p><p class=\"muted\">Privacy: "+esc(hn.privacy||"Comment text and author are not stored.")+"</p>":"<p class=\"muted\">No Ask HN comment signal sample has been stored for this item yet. The scheduled collector samples up to 8 top-level comments per story.</p>");$("rawDetailBody").appendChild(hnBox);const sr=x.metadata&&x.metadata.similarity_review?x.metadata.similarity_review:null;const srBox=document.createElement("section");srBox.className="card panel";srBox.innerHTML="<h4>Similar / Possible Duplicate Items (advisory only)</h4>"+(sr?"<p><strong>Status:</strong> "+esc(sr.status)+" · <strong>Possible matches:</strong> "+Number(sr.candidate_count||0)+" · <strong>Checked:</strong> "+esc(sr.checked_at||"—")+"</p>"+((sr.candidates||[]).length?sr.candidates.map(c=>"<p>#"+Number(c.id)+" · "+esc(c.title)+" · <strong>"+Math.round(Number(c.similarity||0)*100)+"%</strong> · "+esc(c.source_name||"")+" · "+(c.item_url?'<a href="'+esc(c.item_url)+'" target="_blank" rel="noopener noreferrer">Open</a>':"")+"</p>").join(""):"<p class=\\"muted\\">No likely title matches found at the current threshold.</p>"):"<p class=\\"muted\\">Not scanned yet. Use Find Similar / Duplicate Items in Raw Items Management.</p>")+"<p class=\\"muted\\">Similarity is a title-based signal, not a confirmed duplicate decision. Review the original items before marking anything duplicate.</p>";$("rawDetailBody").appendChild(srBox);$("rawDetail").classList.remove("hidden");if(!x.is_demo){$("detailReviewStatus").value=x.review_status||"unreviewed";$("detailReviewNote").value=x.review_note||"";$("saveRawReview").onclick=async()=>{try{await api("/api/admin/raw-items/"+x.id,{method:"PATCH",body:JSON.stringify({review_status:$("detailReviewStatus").value,review_note:$("detailReviewNote").value})});$("reviewActionMsg").textContent="Review saved.";await loadRawItems();const refreshed=$("rawItemsBody").querySelector('button[data-raw-detail="'+x.id+'"]');if(refreshed)refreshed.click()}catch(err){$("reviewActionMsg").textContent=err.message}};const create=$("createNeedDraft");if(create)create.onclick=async()=>{try{const result=await api("/api/admin/raw-items/"+x.id,{method:"POST",body:JSON.stringify({})});$("reviewActionMsg").textContent=result.already_exists?"Need draft already exists: #"+result.id:"Need draft created: #"+result.id+" (status: new).";await loadRawItems();const refreshed=$("rawItemsBody").querySelector('button[data-raw-detail="'+x.id+'"]');if(refreshed)refreshed.click()}catch(err){$("reviewActionMsg").textContent=err.message}}}$("rawDetail").scrollIntoView({behavior:"smooth"})}catch(err){$("rawListMsg").textContent=err.message}});
 
@@ -783,6 +894,14 @@ export default {
     errors.push("demand_quality_review: "+String(error?.message||error).slice(0,500));
     console.error("Scheduled demand quality review failed:",error);
    }
+
+   try {
+    summary.demand_watchlist=await runDemandWatchlistAccumulation(env,500);
+    console.log("Scheduled demand watchlist accumulation completed:",JSON.stringify(summary.demand_watchlist));
+   } catch(error) {
+    errors.push("demand_watchlist: "+String(error?.message||error).slice(0,500));
+    console.error("Scheduled demand watchlist accumulation failed:",error);
+   }
    const status=errors.length===0?"success":(summary.screening||summary.rule_based_auto_review||summary.similarity_review||summary.demand_quality_review?"partial":"failed");
    try {
     if(runId!==null) await env.DB.prepare("UPDATE automation_runs SET status=?,finished_at=?,summary_json=?,error_text=? WHERE id=?")
@@ -969,6 +1088,50 @@ export default {
      const updatedComment=await env.DB.prepare("SELECT moderation_status FROM feedback_comments WHERE feedback_id=?").bind(id).first();
      return json({success:true,review_status:updated?.review_status||null,comment_status:updatedComment?.moderation_status||null},200,{"Cache-Control":"no-store"});
     }catch(e){console.error("Feedback moderation failed:",{name:e?.name||"Error",message:e?.message||String(e),cause:e?.cause?String(e.cause):null,stack:e?.stack||null});return json({success:false,error:"Unable to moderate feedback"},500)}
+   }
+
+
+   if(path==="/api/admin/demand-watchlist"&&method==="GET"){
+    try{
+     const category=url.searchParams.get("category")||"",status=url.searchParams.get("status")||"",q=(url.searchParams.get("q")||"").slice(0,150);
+     const allowedCategories=["email_communication","document_tools","task_management","automation_ai","collaboration","developer_tools","other"];
+     if(category&&!allowedCategories.includes(category))return json({success:false,error:"Invalid category"},400);
+     if(status&&!["candidate","needs_review","ambiguous"].includes(status))return json({success:false,error:"Invalid candidate status"},400);
+     const where=[],args=[];
+     if(category){where.push("c.category=?");args.push(category)}
+     if(status){where.push("c.match_status=?");args.push(status)}
+     if(q){where.push("c.display_title LIKE ?");args.push("%"+q+"%")}
+     const clause=where.length?" WHERE "+where.join(" AND "):"";
+     const totalRow=await env.DB.prepare("SELECT COUNT(*) AS total FROM demand_watchlist_candidates c"+clause).bind(...args).first();
+     const limit=Math.max(1,Math.min(100,Number(url.searchParams.get("limit")||50)||50));
+     const candidates=await env.DB.prepare(
+      "SELECT c.id,c.display_title,c.category,c.match_status,c.first_seen_at,c.last_seen_at,c.updated_at,"+
+      "COUNT(e.id) AS evidence_count,COUNT(DISTINCT e.platform) AS platform_count,MAX(e.evidence_at) AS last_evidence_at "+
+      "FROM demand_watchlist_candidates c LEFT JOIN demand_watchlist_evidence e ON e.candidate_id=c.id"+clause+
+      " GROUP BY c.id ORDER BY COALESCE(MAX(e.evidence_at),c.last_seen_at) DESC,c.updated_at DESC LIMIT ?"
+     ).bind(...args,limit).all();
+     const ids=(candidates.results||[]).map(row=>row.id);
+     let evidenceByCandidate={};
+     if(ids.length){
+      const placeholders=ids.map(()=>"?").join(",");
+      const evidence=await env.DB.prepare(
+       "SELECT e.candidate_id,e.raw_item_id,e.platform,e.signal_type,e.evidence_at,e.match_basis,e.similarity_score,r.title "+
+       "FROM demand_watchlist_evidence e LEFT JOIN raw_items r ON r.id=e.raw_item_id "+
+       "WHERE e.candidate_id IN ("+placeholders+") ORDER BY e.evidence_at DESC LIMIT 500"
+      ).bind(...ids).all();
+      for(const item of evidence.results||[]){(evidenceByCandidate[item.candidate_id] ||= []).push(item)}
+     }
+     const unresolvedCount=await env.DB.prepare("SELECT COUNT(*) AS total FROM demand_watchlist_unresolved WHERE resolved_at IS NULL").first();
+     const unresolved=await env.DB.prepare(
+      "SELECT u.raw_item_id,r.title,u.possible_candidate_ids_json,u.match_basis,u.created_at "+
+      "FROM demand_watchlist_unresolved u LEFT JOIN raw_items r ON r.id=u.raw_item_id "+
+      "WHERE u.resolved_at IS NULL ORDER BY u.created_at DESC LIMIT 50"
+     ).all();
+     return json({success:true,total:Number(totalRow?.total||0),unresolved_count:Number(unresolvedCount?.total||0),data:(candidates.results||[]).map(c=>({...c,evidence:(evidenceByCandidate[c.id]||[]).slice(0,5)})),unresolved:unresolved.results||[]},200,{"Cache-Control":"no-store"});
+    }catch(e){
+     console.error("Demand watchlist read failed:",e);
+     return json({success:false,error:"Demand watchlist is unavailable; confirm that migration 0004 has been applied."},503,{"Cache-Control":"no-store"});
+    }
    }
 
    if(path==="/api/admin/demand-quality-review"&&method==="POST"){try{let body={};try{body=await request.json()}catch{}const result=await runDemandQualityReview(env,body.limit||500);return json({success:true,...result},200,{"Cache-Control":"no-store"})}catch(e){console.error("Demand quality review failed:",e);return json({success:false,error:"Unable to score demand quality"},500,{"Cache-Control":"no-store"})}}
