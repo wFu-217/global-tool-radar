@@ -250,7 +250,7 @@ function autoReviewTokens(value){return [...new Set(String(value||"").toLowerCas
 function autoReviewSimilarity(a,b){const A=new Set(autoReviewTokens(a)),B=new Set(autoReviewTokens(b));if(!A.size||!B.size)return 0;let n=0;for(const x of A)if(B.has(x))n++;return n/(A.size+B.size-n)}
 
 
-async function runDemandWatchlistAccumulation(env, limit = 500) {
+export async function runDemandWatchlistAccumulation(env, limit = 500) {
  const required = ["demand_watchlist_candidates","demand_watchlist_evidence","demand_watchlist_unresolved"];
  const tableRows = await env.DB.prepare("SELECT name FROM sqlite_master WHERE type='table'").all();
  const tableNames = new Set((tableRows.results || []).map(row => row.name));
@@ -273,6 +273,7 @@ async function runDemandWatchlistAccumulation(env, limit = 500) {
  ).all();
  const candidates = (candidatesResult.results || []).map(row => ({...row}));
  let scanned = 0, attached = 0, ambiguous = 0, createdCandidates = 0, alreadyAssigned = 0;
+
  for (const row of rows.results || []) {
   let metadata = {};
   try { metadata = row.metadata ? JSON.parse(row.metadata) : {}; } catch {}
@@ -280,25 +281,28 @@ async function runDemandWatchlistAccumulation(env, limit = 500) {
   const signalType = String(metadata.screening?.signal_type || "");
   if (!["user_problem","feature_request","bug_report"].includes(signalType)) continue;
   scanned++;
-  const existing = await env.DB.prepare("SELECT candidate_id FROM demand_watchlist_evidence WHERE raw_item_id=?").bind(row.id).first();
-  if (existing) { alreadyAssigned++; continue; }
 
   const category = String(metadata.screening?.category || "other").slice(0,80) || "other";
   const match = chooseDemandWatchlistMatch(row.title, category, candidates);
   const evidenceAt = String(row.published_at || row.collected_at || new Date().toISOString());
   const platform = String(row.platform || "Unknown").slice(0,100);
+
   if (match.status === "ambiguous") {
    const possibleIds = match.matches.map(item => String(item.candidate.id));
-   await env.DB.prepare(
-    "INSERT INTO demand_watchlist_unresolved (raw_item_id,possible_candidate_ids_json,match_basis) VALUES (?,?,?) " +
-    "ON CONFLICT(raw_item_id) DO UPDATE SET possible_candidate_ids_json=excluded.possible_candidate_ids_json,match_basis=excluded.match_basis " +
-    "WHERE demand_watchlist_unresolved.resolved_at IS NULL"
-   ).bind(row.id,JSON.stringify(possibleIds),"title_similarity_ambiguous").run();
+   await env.DB.batch([
+    env.DB.prepare(
+     "INSERT INTO demand_watchlist_unresolved (raw_item_id,possible_candidate_ids_json,match_basis) VALUES (?,?,?) " +
+     "ON CONFLICT(raw_item_id) DO UPDATE SET possible_candidate_ids_json=excluded.possible_candidate_ids_json,match_basis=excluded.match_basis " +
+     "WHERE demand_watchlist_unresolved.resolved_at IS NULL"
+    ).bind(row.id,JSON.stringify(possibleIds),"title_similarity_ambiguous")
+   ]);
    ambiguous++;
    continue;
   }
 
   let candidateId, matchBasis, similarityScore = null;
+  const statements = [];
+  let candidateInsertIndex = -1;
   if (match.status === "match") {
    candidateId = String(match.best.candidate.id);
    matchBasis = "title_similarity_jaccard";
@@ -307,31 +311,41 @@ async function runDemandWatchlistAccumulation(env, limit = 500) {
    candidateId = demandWatchlistSeedId(row.id);
    matchBasis = "seed_raw_item";
    const displayTitle = String(row.title || ("Raw Item #" + row.id)).trim().slice(0,500) || ("Raw Item #" + row.id);
-   await env.DB.prepare(
+   candidateInsertIndex = statements.length;
+   statements.push(env.DB.prepare(
     "INSERT INTO demand_watchlist_candidates (id,display_title,category,match_status,first_seen_at,last_seen_at) VALUES (?,?,?,'candidate',?,?) " +
     "ON CONFLICT(id) DO NOTHING"
-   ).bind(candidateId,displayTitle,category,evidenceAt,evidenceAt).run();
+   ).bind(candidateId,displayTitle,category,evidenceAt,evidenceAt));
    if (!candidates.some(candidate => candidate.id === candidateId)) {
     candidates.push({id:candidateId,display_title:displayTitle,category,match_status:"candidate"});
-    createdCandidates++;
    }
   }
 
-  await env.DB.prepare(
+  const evidenceInsertIndex = statements.length;
+  statements.push(env.DB.prepare(
    "INSERT OR IGNORE INTO demand_watchlist_evidence (candidate_id,raw_item_id,source_id,platform,signal_type,evidence_at,match_basis,similarity_score) VALUES (?,?,?,?,?,?,?,?)"
-  ).bind(candidateId,row.id,row.source_id ?? null,platform,signalType,evidenceAt,matchBasis,similarityScore).run();
-  const linked = await env.DB.prepare("SELECT 1 AS linked FROM demand_watchlist_evidence WHERE raw_item_id=? AND candidate_id=?").bind(row.id,candidateId).first();
-  if (linked) {
-   await env.DB.prepare("UPDATE demand_watchlist_candidates SET last_seen_at=CASE WHEN last_seen_at<? THEN ? ELSE last_seen_at END,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(evidenceAt,evidenceAt,candidateId).run();
-   await env.DB.prepare("UPDATE demand_watchlist_unresolved SET resolved_at=? WHERE raw_item_id=? AND resolved_at IS NULL").bind(new Date().toISOString(),row.id).run();
+  ).bind(candidateId,row.id,row.source_id ?? null,platform,signalType,evidenceAt,matchBasis,similarityScore));
+  statements.push(env.DB.prepare(
+   "UPDATE demand_watchlist_candidates SET last_seen_at=CASE WHEN last_seen_at<? THEN ? ELSE last_seen_at END,updated_at=CURRENT_TIMESTAMP " +
+   "WHERE id=? AND EXISTS (SELECT 1 FROM demand_watchlist_evidence WHERE raw_item_id=? AND candidate_id=?)"
+  ).bind(evidenceAt,evidenceAt,candidateId,row.id,candidateId));
+  statements.push(env.DB.prepare(
+   "UPDATE demand_watchlist_unresolved SET resolved_at=? WHERE raw_item_id=? AND resolved_at IS NULL " +
+   "AND EXISTS (SELECT 1 FROM demand_watchlist_evidence WHERE raw_item_id=? AND candidate_id=?)"
+  ).bind(new Date().toISOString(),row.id,row.id,candidateId));
+
+  const results = await env.DB.batch(statements);
+  if (candidateInsertIndex >= 0 && Number(results[candidateInsertIndex]?.meta?.changes || 0) > 0) {
+   createdCandidates++;
+  }
+  if (Number(results[evidenceInsertIndex]?.meta?.changes || 0) > 0) {
    attached++;
   } else {
    alreadyAssigned++;
   }
  }
- return {schema_ready:true,scanned,attached,ambiguous,created_candidates:createdCandidates,already_assigned:alreadyAssigned,review_status_changed:false,needs_created:0,published:0,method:"conservative_title_similarity_v1"};
+ return {schema_ready:true,scanned,attached,ambiguous,created_candidates:createdCandidates,already_assigned:alreadyAssigned,review_status_changed:false,needs_created:0,published:0,method:"conservative_title_similarity_v1_batched"};
 }
-
 async function ensureProblemClusterNeedTable(env){await env.DB.prepare("CREATE TABLE IF NOT EXISTS problem_cluster_needs (cluster_id TEXT PRIMARY KEY, need_id INTEGER NOT NULL UNIQUE, member_ids TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").run()}
 
 async function runSimilarityReview(env,limit=200){
