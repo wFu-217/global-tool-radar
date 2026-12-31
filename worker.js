@@ -1312,3 +1312,5 @@ export default {
  }
 };
 // [deploy-demand-quality] explicitly approved production release marker
+
+// [deploy-hn-worker] approved production deployment for PR #74
