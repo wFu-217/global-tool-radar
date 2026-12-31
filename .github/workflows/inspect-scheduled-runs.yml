@@ -350,13 +350,14 @@ jobs:
               comment_text="$(printf '%s' "$comment" | jq -r 'select(.deleted != true and .dead != true) | .text // ""' 2>/dev/null || true)"
               [[ -n "$comment_text" ]] || continue
               scanned_comments=$((scanned_comments+1))
-              if printf '%s' "$comment_text" | grep -Eiq "(can't|cannot|unable|struggl|problem|issue|broken|fail|frustrat|annoy|wish|need|looking for|how do you|anyone know)"; then
+              # Keep this read-only diagnostic aligned with SIGNALS in scripts/collect-hn-comment-signals.mjs.
+              if printf '%s' "$comment_text" | grep -Eiq '(^|[^[:alnum:]_])(can.t|cannot|unable|struggl[[:alnum:]_]*|problems?|issues?|broken|fail[[:alnum:]_]*|frustrat[[:alnum:]_]*|annoy[[:alnum:]_]*|wishes|wish|needs?|needed|needing|looking for|how do you|anyone know)([^[:alnum:]_]|$)'; then
                 pain_comments=$((pain_comments+1))
               fi
-              if printf '%s' "$comment_text" | grep -Eiq "(recommend|alternative|what do you use|any tool|is there a tool|looking for)"; then
+              if printf '%s' "$comment_text" | grep -Eiq '(^|[^[:alnum:]_])(recommend[[:alnum:]_]*|alternatives?|what do you use|any tool|good tool|is there a tool|looking for)([^[:alnum:]_]|$)'; then
                 request_comments=$((request_comments+1))
               fi
-              if printf '%s' "$comment_text" | grep -Eiq "(workaround|manual|hack|script|temporary fix|takes too long)"; then
+              if printf '%s' "$comment_text" | grep -Eiq '(^|[^[:alnum:]_])(workarounds?|manual|hacks?|scripts?|temporary fix|takes too long)([^[:alnum:]_]|$)'; then
                 workaround_comments=$((workaround_comments+1))
               fi
             done
