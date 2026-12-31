@@ -862,6 +862,16 @@ export default {
    }
    const summary={started_at:startedAt,github_collection:null,hackernews_collection:null,screening:null,rule_based_auto_review:null,similarity_review:null,demand_quality_review:null};
    const errors=[];
+   const persistProgress=async stage=>{
+    summary.progress_stage=stage;
+    summary.progress_updated_at=new Date().toISOString();
+    if(runId===null)return;
+    try{
+     await env.DB.prepare("UPDATE automation_runs SET summary_json=? WHERE id=?").bind(JSON.stringify(summary),runId).run();
+    }catch(error){
+     console.error("Unable to persist scheduled pipeline progress:",stage,error);
+    }
+   };
    try {
     const collectionResponse=await collectGitHubIssues(env,{scheduled:true,skipAutoReview:true});
     summary.github_collection=await collectionResponse.json();
@@ -871,6 +881,7 @@ export default {
     errors.push("github_collection: "+String(error?.message||error).slice(0,500));
     console.error("Scheduled GitHub collection failed:",error);
    }
+   await persistProgress("github_collection");
    try {
     const hackerNewsResponse=await collectHackerNews(env,{scheduled:true,skipAutoReview:true});
     summary.hackernews_collection=await hackerNewsResponse.json();
@@ -880,6 +891,7 @@ export default {
     errors.push("hackernews_collection: "+String(error?.message||error).slice(0,500));
     console.error("Scheduled Hacker News collection failed:",error);
    }
+   await persistProgress("hackernews_collection");
    try {
     summary.screening=await runRuleBasedScreening(env,500);
     console.log("Scheduled real-item screening completed:",JSON.stringify(summary.screening));
@@ -887,6 +899,7 @@ export default {
     errors.push("screening: "+String(error?.message||error).slice(0,500));
     console.error("Scheduled real-item screening failed:",error);
    }
+   await persistProgress("screening");
    try {
     summary.rule_based_auto_review=await runRuleBasedAutoReview(env);
     console.log("Scheduled rule-based auto-review completed:",JSON.stringify(summary.rule_based_auto_review));
@@ -894,6 +907,7 @@ export default {
     errors.push("rule_based_auto_review: "+String(error?.message||error).slice(0,500));
     console.error("Scheduled rule-based auto-review failed:",error);
    }
+   await persistProgress("rule_based_auto_review");
    try {
     summary.similarity_review=await runSimilarityReview(env,200);
     console.log("Scheduled similarity review completed:",JSON.stringify(summary.similarity_review));
@@ -901,6 +915,7 @@ export default {
     errors.push("similarity_review: "+String(error?.message||error).slice(0,500));
     console.error("Scheduled similarity review failed:",error);
    }
+   await persistProgress("similarity_review");
    try {
     summary.demand_quality_review=await runDemandQualityReview(env,500);
     console.log("Scheduled demand quality review completed:",JSON.stringify(summary.demand_quality_review));
@@ -908,6 +923,7 @@ export default {
     errors.push("demand_quality_review: "+String(error?.message||error).slice(0,500));
     console.error("Scheduled demand quality review failed:",error);
    }
+   await persistProgress("demand_quality_review");
 
    try {
     summary.demand_watchlist=await runDemandWatchlistAccumulation(env,500);
@@ -916,6 +932,7 @@ export default {
     errors.push("demand_watchlist: "+String(error?.message||error).slice(0,500));
     console.error("Scheduled demand watchlist accumulation failed:",error);
    }
+   await persistProgress("demand_watchlist");
    const status=errors.length===0?"success":(summary.screening||summary.rule_based_auto_review||summary.similarity_review||summary.demand_quality_review?"partial":"failed");
    try {
     if(runId!==null) await env.DB.prepare("UPDATE automation_runs SET status=?,finished_at=?,summary_json=?,error_text=? WHERE id=?")
