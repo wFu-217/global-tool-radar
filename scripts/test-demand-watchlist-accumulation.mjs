@@ -78,7 +78,7 @@ const roundcube = sqlite.prepare(
   "FROM demand_watchlist_candidates c JOIN demand_watchlist_evidence e ON e.candidate_id=c.id " +
   "WHERE c.id='raw-2' GROUP BY c.id"
 ).get();
-assert.deepEqual(roundcube, { id: "raw-1", evidence_count: 2, platform_count: 2 });
+assert.deepEqual({ ...roundcube }, { id: "raw-2", evidence_count: 2, platform_count: 2 });
 
 const n8n = sqlite.prepare(
   "SELECT COUNT(*) AS evidence_count FROM demand_watchlist_evidence WHERE raw_item_id=3 AND candidate_id='raw-3'"
