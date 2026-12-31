@@ -263,6 +263,8 @@ async function runDemandWatchlistAccumulation(env, limit = 500) {
   "WHERE (NOT json_valid(r.metadata) OR COALESCE(json_extract(r.metadata,'$.test_data'),0)<>1) " +
   "AND json_valid(r.metadata) " +
   "AND json_extract(r.metadata,'$.screening.signal_type') IN ('user_problem','feature_request','bug_report') " +
+  "AND NOT EXISTS (SELECT 1 FROM demand_watchlist_evidence e WHERE e.raw_item_id=r.id) " +
+  "AND NOT EXISTS (SELECT 1 FROM demand_watchlist_unresolved u WHERE u.raw_item_id=r.id AND u.resolved_at IS NULL) " +
   "ORDER BY COALESCE(r.published_at,r.collected_at) DESC,r.id DESC LIMIT ?"
  ).bind(Math.max(1,Math.min(500,Number(limit)||500))).all();
 
