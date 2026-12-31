@@ -5,9 +5,9 @@ const MAX_COMMENTS_PER_STORY = 8;
 // Use word boundaries so short stems (especially "need" and "issue") do not
 // match unrelated words such as "needless" or "tissue".
 const SIGNALS = {
-  pain_problem: /\\b(?:can't|cannot|unable|struggl\\w*|problems?|issues?|broken|fail\\w*|frustrat\\w*|annoy\\w*|wishes|wish|needs?|needed|needing|looking for|how do you|anyone know)\\b/i,
-  tool_request: /\\b(?:recommend\\w*|alternatives?|what do you use|any tool|good tool|is there a tool|looking for)\\b/i,
-  workaround: /\\b(?:workarounds?|manual|hacks?|scripts?|temporary fix|takes too long)\\b/i,
+  pain_problem: /\b(?:can't|cannot|unable|struggl\w*|problems?|issues?|broken|fail\w*|frustrat\w*|annoy\w*|wishes|wish|needs?|needed|needing|looking for|how do you|anyone know)\b/i,
+  tool_request: /\b(?:recommend\w*|alternatives?|what do you use|any tool|good tool|is there a tool|looking for)\b/i,
+  workaround: /\b(?:workarounds?|manual|hacks?|scripts?|temporary fix|takes too long)\b/i,
 };
 
 export function classifyCommentText(rawText) {
