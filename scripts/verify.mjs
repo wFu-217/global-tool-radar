@@ -67,7 +67,7 @@ if (existsSync("migrations/0004_demand_watchlist_v1.sql")) {
   const checks = [
     ["stable candidate table", /CREATE TABLE IF NOT EXISTS demand_watchlist_candidates/i],
     ["unique Raw Item evidence", /raw_item_id INTEGER NOT NULL UNIQUE/i],
-    ["evidence-to-candidate relationship", /candidate_id TEXT NOT NULL[\\s\\S]*REFERENCES demand_watchlist_candidates/i],
+    ["evidence-to-candidate relationship", /candidate_id TEXT NOT NULL[\s\S]*REFERENCES demand_watchlist_candidates/i],
     ["ambiguity queue", /CREATE TABLE IF NOT EXISTS demand_watchlist_unresolved/i],
     ["bounded similarity score", /similarity_score REAL CHECK/i],
     ["no automatic migration execution", /NOT applied automatically/i],
