@@ -1477,3 +1477,5 @@ export default {
 // [deploy-demand-quality] explicitly approved production release marker
 
 // [deploy-hn-worker] approved production deployment for PR #74
+
+// [deploy-demand-watchlist] approved production deployment after D1 migration 0004
