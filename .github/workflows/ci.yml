@@ -41,3 +41,6 @@ jobs:
 
       - name: Test demand watchlist SQLite schema
         run: node scripts/test-demand-watchlist-schema.mjs
+
+      - name: Test demand watchlist batched accumulation
+        run: node scripts/test-demand-watchlist-accumulation.mjs
