@@ -44,11 +44,7 @@ if (existsSync("index.html")) {
   else pass("Website HTML closing tag is present");
 }
 
-if (failed) {
-  console.error("Project integrity checks failed.");
-  process.exit(1);
-}
-console.log("All project integrity checks passed.");
+
 
 if (existsSync("migrations/0003_add_automation_run_history.sql")) {
   const migration = readFileSync("migrations/0003_add_automation_run_history.sql", "utf8");
@@ -111,3 +107,9 @@ else pass("Demand watchlist matching helper identifies clear matches");
 if (demandWatchlistSeedId(123) !== "raw-123")
   fail("Demand watchlist seed IDs are not deterministic");
 else pass("Demand watchlist seed IDs are deterministic");
+
+if (failed) {
+  console.error("Project integrity checks failed.");
+  process.exit(1);
+}
+console.log("All project integrity checks passed.");
