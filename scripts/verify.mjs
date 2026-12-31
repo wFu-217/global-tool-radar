@@ -64,3 +64,21 @@ if (existsSync("worker.js")) {
   if (!/UPDATE automation_runs SET status/.test(worker)) fail("Scheduled automation does not record run completion");
   else pass("Scheduled automation records run completion");
 }
+
+if (existsSync("migrations/0004_demand_watchlist_v1.sql")) {
+  const migration = readFileSync("migrations/0004_demand_watchlist_v1.sql", "utf8");
+  const checks = [
+    ["stable candidate table", /CREATE TABLE IF NOT EXISTS demand_watchlist_candidates/i],
+    ["unique Raw Item evidence", /raw_item_id INTEGER NOT NULL UNIQUE/i],
+    ["evidence-to-candidate relationship", /candidate_id TEXT NOT NULL[\\s\\S]*REFERENCES demand_watchlist_candidates/i],
+    ["ambiguity queue", /CREATE TABLE IF NOT EXISTS demand_watchlist_unresolved/i],
+    ["bounded similarity score", /similarity_score REAL CHECK/i],
+    ["no automatic migration execution", /NOT applied automatically/i],
+  ];
+  for (const [label, pattern] of checks) {
+    if (!pattern.test(migration)) fail("Demand watchlist migration is missing " + label);
+    else pass("Demand watchlist migration includes " + label);
+  }
+} else {
+  fail("Demand watchlist migration is missing");
+}
