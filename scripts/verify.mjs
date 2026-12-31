@@ -1,4 +1,5 @@
 import { readFileSync, existsSync } from "node:fs";
+import { chooseDemandWatchlistMatch, demandWatchlistSeedId } from "../demand-watchlist.mjs";
 
 let failed = false;
 function fail(message) {
@@ -82,3 +83,31 @@ if (existsSync("migrations/0004_demand_watchlist_v1.sql")) {
 } else {
   fail("Demand watchlist migration is missing");
 }
+
+
+if (existsSync("worker.js")) {
+  const worker = readFileSync("worker.js", "utf8");
+  const checks = [
+    ["scheduled demand watchlist accumulation", /runDemandWatchlistAccumulation\(env,500\)/],
+    ["authenticated read-only demand watchlist API", /path===["']\/api\/admin\/demand-watchlist["']&&method===["']GET["']/],
+    ["watchlist excludes demo data", /json_extract\(r\.metadata,'\$\.test_data'\)/],
+    ["watchlist never creates Needs", /needs_created:0/],
+    ["watchlist is integrated into admin UI", /Persistent Demand Watchlist/],
+  ];
+  for (const [label, pattern] of checks) {
+    if (!pattern.test(worker)) fail("Missing demand watchlist safeguard: " + label);
+    else pass("Detected " + label);
+  }
+}
+
+const watchlistMatchTest = chooseDemandWatchlistMatch(
+  "Roundcube cannot parse short BODYSTRUCTURE token lists correctly",
+  "developer_tools",
+  [{id:"raw-1",category:"developer_tools",display_title:"Roundcube fails to parse short BODYSTRUCTURE token lists"}],
+);
+if (watchlistMatchTest.status !== "match" || watchlistMatchTest.best.candidate.id !== "raw-1")
+  fail("Demand watchlist matching helper does not identify a clear same-category match");
+else pass("Demand watchlist matching helper identifies clear matches");
+if (demandWatchlistSeedId(123) !== "raw-123")
+  fail("Demand watchlist seed IDs are not deterministic");
+else pass("Demand watchlist seed IDs are deterministic");
