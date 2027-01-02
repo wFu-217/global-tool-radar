@@ -1469,3 +1469,5 @@ export default {
 // [deploy-demand-watchlist] approved production deployment after D1 migration 0004
 
 // [deploy-demand-watchlist] production release for PR #82 batched persistence and progress tracking
+
+// Production release marker: enable bounded scheduled Stack Exchange collection (PR #85).
