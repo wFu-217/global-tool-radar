@@ -9,7 +9,8 @@ The scheduled pipeline collects a bounded sample of public Stack Overflow questi
 - Tags are queried separately because the `/questions` endpoint treats a semicolon-delimited tag list as an AND constraint.
 - Maximum 20 results per tag request and 100 newly stored Raw Items per UTC day.
 - No API key or paid service is required for the initial version.
-- Each tag has an independent collection cursor so one topic cannot skip another topic's questions.
+- Each tag has an independent timestamp cursor and page cursor so one topic cannot skip another topic's questions.
+- Initial collection starts with a six-hour lookback; subsequent runs continue paginated windows in ascending creation order so new questions do not shift older pages.
 - API backoff is persisted and respected before the next request.
 
 ## Data and safety
