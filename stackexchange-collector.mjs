@@ -73,11 +73,11 @@ export async function collectStackExchange(env, {
 
     for (const tag of selectedTags) {
       if (insertedCount >= remaining) break;
-      const fromdate = Number.isInteger(cursors[tag]) ? cursors[tag] : nowSeconds - 86400;
+      const fromdate = Number.isInteger(cursors[tag]) ? cursors[tag] : nowSeconds - 6 * 3600;
       const page = Number.isInteger(tagPages[tag]) && tagPages[tag] > 0 ? tagPages[tag] : 1;
       const apiUrl = new URL("https://api.stackexchange.com/2.3/questions");
       apiUrl.searchParams.set("site", "stackoverflow");
-      apiUrl.searchParams.set("order", "desc");
+      apiUrl.searchParams.set("order", "asc");
       apiUrl.searchParams.set("sort", "creation");
       apiUrl.searchParams.set("pagesize", String(PER_TAG_PAGE_SIZE));
       apiUrl.searchParams.set("page", String(page));
