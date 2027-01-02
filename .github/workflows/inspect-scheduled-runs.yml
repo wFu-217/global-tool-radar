@@ -71,7 +71,7 @@ jobs:
             exit 1
           fi
 
-          sql="SELECT id, task_name, trigger_source, status, started_at, finished_at, summary_json, CASE WHEN error_text IS NULL OR error_text='' THEN 0 ELSE 1 END AS has_error FROM automation_runs ORDER BY id DESC LIMIT 10;"
+          sql="SELECT id, task_name, trigger_source, status, started_at, finished_at, summary_json, CASE WHEN error_text IS NULL OR error_text='' THEN 0 ELSE 1 END AS has_error, ROUND((julianday(COALESCE(finished_at,CURRENT_TIMESTAMP))-julianday(started_at))*1440,1) AS elapsed_minutes, CASE WHEN status='running' AND (julianday(CURRENT_TIMESTAMP)-julianday(started_at))*1440 > 30 THEN 1 ELSE 0 END AS is_stale FROM automation_runs ORDER BY id DESC LIMIT 10;"
           body="$(jq -n --arg sql "$sql" '{sql:$sql}')"
           response="$(mktemp)"
           status="$(curl --silent --show-error --output "$response" --write-out '%{http_code}' \
@@ -89,8 +89,8 @@ jobs:
 
           echo "## Latest scheduled automation runs" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Run | Status | Started (UTC) | Finished (UTC) | GitHub found / inserted | Hacker News found / inserted | Screening processed | Screening remaining | Review status changed | Auto-review processed | Similarity scanned | Quality scored | Cross-platform candidates | Error recorded |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|---:|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Run | Status | Monitor state | Age (min) | Progress stage | Started (UTC) | Finished (UTC) | GitHub found / inserted | Hacker News found / inserted | Screening processed | Screening remaining | Review status changed | Auto-review processed | Similarity scanned | Quality scored | Cross-platform candidates | Error recorded |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---:|---|---|---:|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---|" >> "$GITHUB_STEP_SUMMARY"
 
           count="$(jq '[.result[]?.results[]?] | length' "$response")"
           if [[ "$count" == "0" ]]; then
@@ -102,6 +102,9 @@ jobs:
               | [
                   (.id | tostring),
                   .status,
+                  (if .is_stale == 1 then "STALE (>30m)" elif .status == "running" then "ACTIVE" elif .has_error == 1 then "ERROR" else "—" end),
+                  (.elapsed_minutes | tostring),
+                  ($s.progress_stage // "—"),
                   .started_at,
                   (.finished_at // "—"),
                   (if $s.github_collection then
@@ -127,9 +130,13 @@ jobs:
           echo "Recent automation run records: $count"
           jq -r '
             .result[]?.results[]?
-            | "Run #\(.id): status=\(.status), started=\(.started_at), finished=\(.finished_at // "pending"), has_error=\(.has_error == 1)"
+            | "Run #\(.id): status=\(.status), monitor_state=\(if .is_stale == 1 then "STALE" elif .status == "running" then "ACTIVE" else .status end), elapsed_minutes=\(.elapsed_minutes), progress_stage=\((try (.summary_json | fromjson | .progress_stage) catch null) // "unknown"), started=\(.started_at), finished=\(.finished_at // "pending"), has_error=\(.has_error == 1)"
           ' "$response"
           rm -f "$response"
+          {
+            echo ""
+            echo "> **Monitor-only stale-run rule:** a record still marked `running` for more than 30 minutes is displayed as `STALE`. This is derived during inspection; the D1 record is never modified."
+          } >> "$GITHUB_STEP_SUMMARY"
 
           # Read-only diagnostic: distinguish missing clusters from single-platform clusters.
           cluster_sql=$(cat <<'SQL'
