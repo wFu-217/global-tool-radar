@@ -20,7 +20,7 @@ export async function collectStackExchange(env, {
   fetchImpl = fetch,
   now = Date.now(),
   tags = DEFAULT_TAGS,
-  dailyLimit = DAILY_INSERT_LIMIT,
+  dailyLimit = null,
 } = {}) {
   try {
     let source = await env.DB.prepare(
@@ -50,7 +50,7 @@ export async function collectStackExchange(env, {
 
     const utcDate = new Date(now).toISOString().slice(0, 10);
     const dailyInserted = config.daily_date === utcDate ? Number(config.daily_inserted || 0) : 0;
-    const limit = Math.max(1, Math.min(DAILY_INSERT_LIMIT, Number(dailyLimit) || DAILY_INSERT_LIMIT));
+    const limit = Math.max(1, Math.min(DAILY_INSERT_LIMIT, Number(dailyLimit ?? config.daily_limit ?? DAILY_INSERT_LIMIT) || DAILY_INSERT_LIMIT));
     const remaining = Math.max(0, limit - dailyInserted);
     if (remaining === 0) {
       return response({ success: true, skipped: true, reason: "daily_limit_reached", daily_limit: limit, inserted: 0, source_id: source.id });
