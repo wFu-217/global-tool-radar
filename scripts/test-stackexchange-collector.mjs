@@ -90,6 +90,35 @@ assert.equal(nextBody.inserted, 1);
 assert.equal(nextBody.duplicates, 1);
 assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM raw_items").get().n, 3);
 
+const pageOneItems = Array.from({ length: 20 }, (_, index) =>
+  question(200 + index, "Automation API question " + index, now + 86400000 + index * 1000, ["api"])
+);
+const pageOne = await collectStackExchange(env, {
+  now: now + 86400000 + 3600000, tags: ["api"], dailyLimit: 50,
+  fetchImpl: async url => {
+    assert.equal(new URL(url).searchParams.get("page"), "1");
+    return new Response(JSON.stringify({ items: pageOneItems, has_more: true, quota_remaining: 180 }), { status: 200 });
+  },
+});
+assert.equal((await pageOne.json()).inserted, 20);
+const sourceAfterPageOne = JSON.parse(sqlite.prepare("SELECT config FROM sources WHERE id=1").get().config);
+assert.equal(sourceAfterPageOne.tag_pages.api, 2);
+
+const pageTwo = await collectStackExchange(env, {
+  now: now + 86400000 + 7200000, tags: ["api"], dailyLimit: 50,
+  fetchImpl: async url => {
+    assert.equal(new URL(url).searchParams.get("page"), "2");
+    return new Response(JSON.stringify({
+      items: [question(220, "Automation API page two question", now + 86400000 + 30000, ["api"])],
+      has_more: false, quota_remaining: 170,
+    }), { status: 200 });
+  },
+});
+assert.equal((await pageTwo.json()).inserted, 1);
+const sourceAfterPageTwo = JSON.parse(sqlite.prepare("SELECT config FROM sources WHERE id=1").get().config);
+assert.equal(sourceAfterPageTwo.tag_pages.api, 1);
+assert.equal(sourceAfterPageTwo.tag_cursors.api, Math.floor((now + 86400000 + 30000) / 1000));
+
 const backoff = await collectStackExchange(env, {
   now: now + 2 * 86400000, tags: ["excel"],
   fetchImpl: async () => new Response(JSON.stringify({ items: [], backoff: 30, quota_remaining: 200 }), { status: 200 }),
