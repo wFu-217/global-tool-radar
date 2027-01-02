@@ -61,6 +61,8 @@ export async function collectStackExchange(env, {
     if (selectedTags.length === 0) return response({ success: false, error: "No valid Stack Overflow tags configured" }, 400);
 
     const cursors = config.tag_cursors && typeof config.tag_cursors === "object" ? { ...config.tag_cursors } : {};
+    const tagPages = config.tag_pages && typeof config.tag_pages === "object" ? { ...config.tag_pages } : {};
+    const tagWindowMax = config.tag_window_max && typeof config.tag_window_max === "object" ? { ...config.tag_window_max } : {};
     let insertedCount = 0;
     let duplicates = 0;
     let found = 0;
@@ -71,12 +73,14 @@ export async function collectStackExchange(env, {
 
     for (const tag of selectedTags) {
       if (insertedCount >= remaining) break;
-      const fromdate = Number.isInteger(cursors[tag]) ? cursors[tag] : nowSeconds - 7 * 86400;
+      const fromdate = Number.isInteger(cursors[tag]) ? cursors[tag] : nowSeconds - 86400;
+      const page = Number.isInteger(tagPages[tag]) && tagPages[tag] > 0 ? tagPages[tag] : 1;
       const apiUrl = new URL("https://api.stackexchange.com/2.3/questions");
       apiUrl.searchParams.set("site", "stackoverflow");
       apiUrl.searchParams.set("order", "desc");
       apiUrl.searchParams.set("sort", "creation");
-      apiUrl.searchParams.set("pagesize", String(Math.min(PER_TAG_PAGE_SIZE, remaining - insertedCount)));
+      apiUrl.searchParams.set("pagesize", String(PER_TAG_PAGE_SIZE));
+      apiUrl.searchParams.set("page", String(page));
       apiUrl.searchParams.set("fromdate", String(fromdate));
       apiUrl.searchParams.set("tagged", tag);
 
@@ -99,8 +103,11 @@ export async function collectStackExchange(env, {
       const items = Array.isArray(payload.items) ? payload.items : [];
       found += items.length;
       hasMore = hasMore || Boolean(payload.has_more);
-      let maxCreation = fromdate;
+      let maxCreation = Math.max(fromdate, Number(tagWindowMax[tag]) || fromdate);
+      let processedItems = 0;
       for (const item of items) {
+        if (insertedCount >= remaining) break;
+        processedItems++;
         if (!Number.isInteger(item.question_id) || !item.title || !item.link) continue;
         const created = Number(item.creation_date) || nowSeconds;
         maxCreation = Math.max(maxCreation, created);
@@ -136,10 +143,18 @@ export async function collectStackExchange(env, {
           new Date(now).toISOString(), JSON.stringify(metadata), "pending"
         ).run();
         insertedCount++;
-        if (insertedCount >= remaining) break;
       }
-      cursors[tag] = Math.max(0, maxCreation - (payload.has_more ? 1 : 0));
-      tagResults.push({ tag, found: items.length, has_more: Boolean(payload.has_more) });
+      tagWindowMax[tag] = maxCreation;
+      if (processedItems < items.length) {
+        tagPages[tag] = page;
+      } else if (payload.has_more && page < 25) {
+        tagPages[tag] = page + 1;
+      } else {
+        cursors[tag] = maxCreation;
+        tagPages[tag] = 1;
+        delete tagWindowMax[tag];
+      }
+      tagResults.push({ tag, page, found: items.length, has_more: Boolean(payload.has_more), page_deferred: processedItems < items.length });
     }
 
     config.site = "stackoverflow";
@@ -148,6 +163,8 @@ export async function collectStackExchange(env, {
     config.daily_date = utcDate;
     config.daily_inserted = dailyInserted + insertedCount;
     config.tag_cursors = cursors;
+    config.tag_pages = tagPages;
+    config.tag_window_max = tagWindowMax;
     config.last_collected_at = Math.max(0, ...Object.values(cursors).filter(Number.isInteger));
     config.last_collection_finished_at = nowSeconds;
     config.last_quota_remaining = quotaRemaining;
