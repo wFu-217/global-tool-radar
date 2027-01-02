@@ -135,7 +135,7 @@ jobs:
           rm -f "$response"
           {
             echo ""
-            echo "> **Monitor-only stale-run rule:** a record still marked `running` for more than 30 minutes is displayed as `STALE`. This is derived during inspection; the D1 record is never modified."
+            printf '%s\n' '> **Monitor-only stale-run rule:** a record still marked `running` for more than 30 minutes is displayed as `STALE`. This is derived during inspection; the D1 record is never modified.'
           } >> "$GITHUB_STEP_SUMMARY"
 
           # Read-only diagnostic: distinguish missing clusters from single-platform clusters.
