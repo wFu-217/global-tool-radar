@@ -36,6 +36,9 @@ jobs:
       - name: Test Ask HN comment signal enrichment
         run: node scripts/test-hn-comment-signals.mjs
 
+      - name: Test Stack Exchange scheduled collector
+        run: node scripts/test-stackexchange-collector.mjs
+
       - name: Test demand watchlist matching
         run: node scripts/test-demand-watchlist.mjs
 

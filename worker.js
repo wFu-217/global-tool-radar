@@ -1,4 +1,5 @@
 import { chooseDemandWatchlistMatch, demandWatchlistSeedId } from "./demand-watchlist.mjs";
+import { collectStackExchange } from "./stackexchange-collector.mjs";
 // Hacker News production deployment approval marker
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -860,7 +861,7 @@ export default {
    } catch(error) {
     console.error("Automation run history is unavailable; continuing scheduled work:",error);
    }
-   const summary={started_at:startedAt,github_collection:null,hackernews_collection:null,screening:null,rule_based_auto_review:null,similarity_review:null,demand_quality_review:null};
+   const summary={started_at:startedAt,github_collection:null,hackernews_collection:null,stackexchange_collection:null,screening:null,rule_based_auto_review:null,similarity_review:null,demand_quality_review:null};
    const errors=[];
    const persistProgress=async stage=>{
     summary.progress_stage=stage;
@@ -892,6 +893,16 @@ export default {
     console.error("Scheduled Hacker News collection failed:",error);
    }
    await persistProgress("hackernews_collection");
+   try {
+    const stackExchangeResponse=await collectStackExchange(env,{scheduled:true});
+    summary.stackexchange_collection=await stackExchangeResponse.json();
+    if(!stackExchangeResponse.ok)errors.push("stackexchange_collection: "+String(summary.stackexchange_collection?.error||"HTTP "+stackExchangeResponse.status).slice(0,500));
+    console.log("Scheduled Stack Exchange collection completed:",JSON.stringify(summary.stackexchange_collection));
+   } catch(error) {
+    errors.push("stackexchange_collection: "+String(error?.message||error).slice(0,500));
+    console.error("Scheduled Stack Exchange collection failed:",error);
+   }
+   await persistProgress("stackexchange_collection");
    try {
     summary.screening=await runRuleBasedScreening(env,500);
     console.log("Scheduled real-item screening completed:",JSON.stringify(summary.screening));
@@ -1255,61 +1266,7 @@ export default {
    }
    if(path==="/api/admin/collect-github-issues"&&method==="POST"){ return await collectGitHubIssues(env); }
    if(path==="/api/admin/collect-hackernews"&&method==="POST"){ return await collectHackerNews(env); }
-   if(path==="/api/admin/collect-stackexchange"&&method==="POST"){
-    try {
-     const sourceName="Stack Overflow - Official API";
-     /** @type {any} */
-     let source=await env.DB.prepare("SELECT id,config FROM sources WHERE name=? AND platform=? LIMIT 1").bind(sourceName,"Stack Exchange").first();
-     if(!source){
-      const inserted=await env.DB.prepare("INSERT INTO sources (name,platform,source_url,source_type,is_active,config) VALUES (?,?,?,?,?,?)").bind(sourceName,"Stack Exchange","https://api.stackexchange.com/2.3/questions","api",1,JSON.stringify({site:"stackoverflow"})).run();
-      source=await env.DB.prepare("SELECT id,config FROM sources WHERE id=?").bind(inserted.meta.last_row_id).first();
-     }
-     if(!source) return json({success:false,error:"Unable to initialize Stack Overflow source"},500,{"Cache-Control":"no-store"});
-     /** @type {Record<string, any>} */
-     let config={};
-     try{config=JSON.parse(source.config||"{}")}catch{config={}}
-     const now=Math.floor(Date.now()/1000);
-     if(Number(config.backoff_until)>now) return json({success:false,error:"Stack Exchange API backoff is active until "+new Date(Number(config.backoff_until)*1000).toISOString()},429,{"Cache-Control":"no-store"});
-     const fromdate=Number.isInteger(config.last_collected_at)?config.last_collected_at:now-7*86400;
-     const apiUrl=new URL("https://api.stackexchange.com/2.3/questions");
-     apiUrl.searchParams.set("site","stackoverflow");
-     apiUrl.searchParams.set("order","desc");
-     apiUrl.searchParams.set("sort","creation");
-     apiUrl.searchParams.set("pagesize","50");
-     apiUrl.searchParams.set("fromdate",String(fromdate));
-     const response=await fetch(apiUrl.toString(),{headers:{"Accept":"application/json","User-Agent":"GlobalToolRadar/1.0 (public question metadata collector)"}});
-     if(!response.ok){const errorBody=await response.text();return json({success:false,error:"Stack Exchange API returned HTTP "+response.status,api_error_detail:errorBody.slice(0,1200)},502,{"Cache-Control":"no-store"});}
-     const payload=await response.json();
-     if(payload.error_id) return json({success:false,error:"Stack Exchange API error: "+String(payload.error_name||payload.error_message||payload.error_id)},502,{"Cache-Control":"no-store"});
-     if(Number(payload.backoff)>0){config.backoff_until=now+Number(payload.backoff);await env.DB.prepare("UPDATE sources SET config=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(JSON.stringify(config),source.id).run();return json({success:false,error:"Stack Exchange API requested a backoff. Retry after "+new Date(config.backoff_until*1000).toISOString()},429,{"Cache-Control":"no-store"});}
-     const items=Array.isArray(payload.items)?payload.items:[];
-     let insertedCount=0,duplicates=0,maxCreation=Number(config.last_collected_at)||0;
-     for(const item of items){
-      if(!Number.isInteger(item.question_id)||!item.title||!item.link) continue;
-      const exists=await env.DB.prepare("SELECT id FROM raw_items WHERE source_id=? AND external_id=? LIMIT 1").bind(source.id,"stackoverflow:"+item.question_id).first();
-      if(exists){duplicates++;maxCreation=Math.max(maxCreation,Number(item.creation_date)||0);continue;}
-      const created=Number(item.creation_date)||now;
-      const license=created>=1525219200?"CC BY-SA 4.0":(created>=1302220800?"CC BY-SA 3.0":"CC BY-SA 2.5");
-      const owner=item.owner||{};
-      const tags=Array.isArray(item.tags)?item.tags:[];
-      const content=["Tags: "+tags.join(", "),"Score: "+Number(item.score||0),"Answers: "+Number(item.answer_count||0),"Answered: "+(item.is_answered?"yes":"no")].join("\n");
-      const metadata={test_data:false,platform:"Stack Exchange",site:"stackoverflow",question_id:item.question_id,question_url:item.link,author_name:owner.display_name||"Unknown",author_profile_url:owner.link||null,tags,score:Number(item.score||0),answer_count:Number(item.answer_count||0),is_answered:Boolean(item.is_answered),license,attribution_required:true,attribution_text:"Content from Stack Overflow; question by "+(owner.display_name||"Unknown")+", licensed under "+license+".",api:"Stack Exchange API v2.3"};
-      await env.DB.prepare("INSERT INTO raw_items (source_id,external_id,title,content,item_url,author,published_at,collected_at,metadata,processing_status) VALUES (?,?,?,?,?,?,?,?,?,?)").bind(source.id,"stackoverflow:"+item.question_id,String(item.title).slice(0,1000),content,item.link,String(owner.display_name||"").slice(0,250),new Date(created*1000).toISOString(),new Date().toISOString(),JSON.stringify(metadata),"pending").run();
-      insertedCount++;
-      maxCreation=Math.max(maxCreation,created);
-     }
-     config.site="stackoverflow";
-     config.last_collected_at=maxCreation||now;
-     config.last_collection_finished_at=now;
-     config.last_quota_remaining=Number.isFinite(Number(payload.quota_remaining))?Number(payload.quota_remaining):null;
-     delete config.backoff_until;
-     await env.DB.prepare("UPDATE sources SET config=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(JSON.stringify(config),source.id).run();
-     return json({success:true,found:items.length,inserted:insertedCount,duplicates,quota_remaining:payload.quota_remaining??null,has_more:Boolean(payload.has_more),source_id:source.id},200,{"Cache-Control":"no-store"});
-    } catch(e) {
-     console.error("Stack Exchange collection error:",e);
-     return json({success:false,error:"Unable to collect Stack Overflow questions"},500,{"Cache-Control":"no-store"});
-    }
-   }
+   if(path==="/api/admin/collect-stackexchange"&&method==="POST"){ return await collectStackExchange(env); }
    if(path==="/api/admin/process-pending"&&method==="POST"){
     try {
      const pending = await env.DB.prepare(
